@@ -33,7 +33,7 @@ if command -v vim &>/dev/null; then
     fi
 
     # Check if we're in a non-interactive environment
-    if [[ ! -t 0 ]] || [[ ! -t 1 ]] || [[ -n "$SSH_CLIENT" ]]; then
+    if [[ "${DOTFILES_NONINTERACTIVE:-0}" == 1 ]] || [[ ! -t 0 ]] || [[ ! -t 1 ]] || [[ -n "$SSH_CLIENT" ]]; then
         # Non-interactive mode - skip plugin installation
         echo "Non-interactive mode detected - vim-plug installed"
         echo "Plugins will be installed automatically on first vim use"

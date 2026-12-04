@@ -3,6 +3,42 @@ set -e
 
 DOTFILES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# ===== Options =====
+# With no options the script behaves as before (asks questions when run in a terminal).
+#   --shell zsh|bash|keep   set the login shell without asking
+#   --non-interactive       never ask; take the defaults below
+#   --git-name NAME         set git user.name  (only if ~/.gitconfig has none)
+#   --git-email EMAIL       set git user.email (only if ~/.gitconfig has none)
+#   --with-ssh              install ~/.ssh/config defaults + the 83rr-poweredge host
+#   --with-claude           merge Claude Code settings + CLAUDE.md (config/claude)
+#   --with-terminal         Linux desktop: Dracula colours + Nerd Font in GNOME Terminal / Ptyxis
+#   --linux-machine         shorthand for --shell zsh --non-interactive --with-ssh --with-claude --with-terminal
+SHELL_CHOICE=""
+NONINTERACTIVE=0
+GIT_NAME=""
+GIT_EMAIL=""
+WITH_SSH=0
+WITH_CLAUDE=0
+WITH_TERMINAL=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --shell) SHELL_CHOICE="$2"; shift 2 ;;
+        --non-interactive) NONINTERACTIVE=1; shift ;;
+        --git-name) GIT_NAME="$2"; shift 2 ;;
+        --git-email) GIT_EMAIL="$2"; shift 2 ;;
+        --with-ssh) WITH_SSH=1; shift ;;
+        --with-claude) WITH_CLAUDE=1; shift ;;
+        --with-terminal) WITH_TERMINAL=1; shift ;;
+        --linux-machine) SHELL_CHOICE="zsh"; NONINTERACTIVE=1; WITH_SSH=1; WITH_CLAUDE=1; WITH_TERMINAL=1; shift ;;
+        -h|--help) sed -n '/^# ===== Options/,/^SHELL_CHOICE/p' "$0" | sed '$d'; exit 0 ;;
+        *) echo "Unknown option: $1"; exit 1 ;;
+    esac
+done
+if [[ ! -t 0 ]] || [[ -n "$SSH_CLIENT" && ! -t 1 ]]; then
+    NONINTERACTIVE=1
+fi
+export DOTFILES_NONINTERACTIVE=$NONINTERACTIVE
+
 echo "=== Dotfiles Setup ==="
 echo "Dotfiles directory: $DOTFILES_DIR"
 
@@ -87,7 +123,9 @@ install_dependencies() {
         if command -v apt-get &>/dev/null; then
             # Debian/Ubuntu/Raspberry Pi OS
             sudo apt-get update
-            sudo apt-get install -y zsh git curl unzip fontconfig
+            sudo apt-get install -y zsh git curl unzip fontconfig vim jq ripgrep
+            # GitHub CLI (in Ubuntu's universe repo); optional, so a miss doesn't stop setup
+            sudo apt-get install -y gh || echo "Note: gh not installed (install it later for 'gh auth login')"
 
         elif command -v dnf &>/dev/null; then
             # Fedora/RHEL
@@ -167,8 +205,25 @@ setup_shell() {
     local current_shell="$(basename "$SHELL")"
     echo "Current default shell: $current_shell"
 
-    # Check if we're in a non-interactive environment (like curl | bash)
-    if [[ ! -t 0 ]] || [[ -n "$SSH_CLIENT" && ! -t 1 ]]; then
+    case "$SHELL_CHOICE" in
+        zsh|bash)
+            if [[ "$current_shell" == "$SHELL_CHOICE" ]]; then
+                echo "Default shell is already $SHELL_CHOICE"
+            else
+                change_shell "$SHELL_CHOICE" || echo "⚠ Could not switch to $SHELL_CHOICE; run: chsh -s \$(which $SHELL_CHOICE)"
+            fi
+            return 0
+            ;;
+        keep)
+            echo "Keeping current shell: $current_shell"
+            return 0
+            ;;
+        "") ;;
+        *) echo "Unknown --shell value: $SHELL_CHOICE (keeping $current_shell)"; return 0 ;;
+    esac
+
+    # Non-interactive environment (like curl | bash, or --non-interactive)
+    if [[ "$NONINTERACTIVE" == 1 ]]; then
         echo ""
         echo "Non-interactive mode detected - keeping current shell ($current_shell)"
         echo "Both bash and zsh configurations are available"
@@ -309,6 +364,22 @@ setup_configs() {
         echo "Setting up Git configuration..."
         bash "$DOTFILES_DIR/config/git/setup.sh"
     fi
+    # Fill in git identity only where it's missing or still the template placeholder
+    local cur_name cur_email
+    cur_name="$(git config --global user.name 2>/dev/null || true)"
+    cur_email="$(git config --global user.email 2>/dev/null || true)"
+    if [[ -n "$GIT_NAME" && ( -z "$cur_name" || "$cur_name" == "YOUR_NAME" ) ]]; then
+        git config --global user.name "$GIT_NAME"
+        echo "✓ git user.name set"
+    fi
+    if [[ -n "$GIT_EMAIL" && ( -z "$cur_email" || "$cur_email" == "YOUR_EMAIL@example.com" ) ]]; then
+        git config --global user.email "$GIT_EMAIL"
+        echo "✓ git user.email set"
+    fi
+    # Use gh for GitHub HTTPS credentials once it's signed in (gh auth login)
+    if command -v gh &>/dev/null && gh auth status &>/dev/null; then
+        gh auth setup-git && echo "✓ git uses gh for GitHub credentials"
+    fi
 
     # Vim configuration
     if [[ -f "$DOTFILES_DIR/config/vim/setup.sh" ]]; then
@@ -316,15 +387,26 @@ setup_configs() {
         bash "$DOTFILES_DIR/config/vim/setup.sh"
     fi
 
-    # Check if we're in a non-interactive environment
-    if [[ ! -t 0 ]] || [[ -n "$SSH_CLIENT" && ! -t 1 ]]; then
+    # Optional extras chosen by flag
+    if [[ "$WITH_SSH" == 1 ]]; then
+        bash "$DOTFILES_DIR/config/ssh/setup.sh" --homelab
+    fi
+    if [[ "$WITH_CLAUDE" == 1 ]]; then
+        bash "$DOTFILES_DIR/config/claude/setup.sh"
+    fi
+    if [[ "$WITH_TERMINAL" == 1 && "$OS" == "Linux" ]]; then
+        bash "$DOTFILES_DIR/scripts/configure-linux-terminal.sh"
+    fi
+
+    # Non-interactive: take the defaults and don't ask
+    if [[ "$NONINTERACTIVE" == 1 ]]; then
         echo ""
-        echo "Non-interactive mode detected - setting up essential configurations"
+        echo "Non-interactive mode - setting up essential configurations"
 
         # Setup Starship automatically in non-interactive mode
         if [[ -f "$DOTFILES_DIR/config/starship/setup.sh" ]]; then
             echo "Setting up Starship prompt..."
-            bash "$DOTFILES_DIR/config/starship/setup.sh"
+            bash "$DOTFILES_DIR/config/starship/setup.sh" || echo "⚠ Starship setup didn't finish (zsh still uses Powerlevel10k)"
         fi
 
         echo "Run ~/dotfiles/scripts/setup.sh locally for full interactive setup"

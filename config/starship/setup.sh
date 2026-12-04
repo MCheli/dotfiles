@@ -14,6 +14,7 @@ ARCH="$(uname -m)"
 
 # Install Starship based on OS
 install_starship() {
+    export PATH="$HOME/.local/bin:$PATH"
     if command -v starship &>/dev/null; then
         echo "Starship is already installed"
         starship --version
@@ -29,7 +30,7 @@ install_starship() {
                 brew install starship
             else
                 echo "Installing Starship via curl..."
-                curl --proto '=https' --tlsv1.2 -fsSL https://starship.rs/install.sh | sh
+                mkdir -p "$HOME/.local/bin" && curl --proto '=https' --tlsv1.2 -fsSL https://starship.rs/install.sh | sh -s -- -y -b "$HOME/.local/bin"
             fi
             ;;
 
@@ -38,7 +39,7 @@ install_starship() {
             if command -v apt-get &>/dev/null && [ -f /etc/debian_version ]; then
                 # Debian/Ubuntu - unfortunately no official package, use curl
                 echo "Installing Starship via curl (Debian/Ubuntu)..."
-                curl --proto '=https' --tlsv1.2 -fsSL https://starship.rs/install.sh | sh
+                mkdir -p "$HOME/.local/bin" && curl --proto '=https' --tlsv1.2 -fsSL https://starship.rs/install.sh | sh -s -- -y -b "$HOME/.local/bin"
             elif command -v dnf &>/dev/null; then
                 # Fedora
                 sudo dnf install starship
@@ -48,7 +49,7 @@ install_starship() {
             else
                 # Fallback to curl install
                 echo "Installing Starship via curl..."
-                curl --proto '=https' --tlsv1.2 -fsSL https://starship.rs/install.sh | sh
+                mkdir -p "$HOME/.local/bin" && curl --proto '=https' --tlsv1.2 -fsSL https://starship.rs/install.sh | sh -s -- -y -b "$HOME/.local/bin"
             fi
             ;;
 
@@ -84,7 +85,7 @@ setup_starship_config() {
     fi
 
     # Check if interactive mode
-    if [[ -t 0 ]] && [[ -z "$SSH_CLIENT" || -t 1 ]]; then
+    if [[ "${DOTFILES_NONINTERACTIVE:-0}" != 1 ]] && [[ -t 0 ]] && [[ -z "$SSH_CLIENT" || -t 1 ]]; then
         # Interactive mode - let user choose style
         echo ""
         echo "Available Starship styles:"
