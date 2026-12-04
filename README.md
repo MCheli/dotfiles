@@ -22,6 +22,21 @@ cd ~/dotfiles
 ./scripts/setup.sh
 ```
 
+### New Linux machine (Ubuntu desktop or server)
+
+Everything in one go, no questions: zsh as the login shell with Powerlevel10k, the shared aliases, git, vim,
+SSH defaults plus the `83rr-poweredge` shortcut, Claude Code settings and notes (`config/claude`), and on a
+desktop the Nerd Font plus Dracula colours in GNOME Terminal or Ptyxis. It asks for your password for `apt`
+and `chsh`.
+
+```bash
+sudo apt-get install -y git && git clone https://github.com/MCheli/dotfiles.git ~/repos/dotfiles && ~/repos/dotfiles/scripts/setup.sh --linux-machine --git-name "Your Name" --git-email you@example.com
+```
+
+Pieces can be picked one by one: `--shell zsh|bash|keep`, `--non-interactive`, `--with-ssh`, `--with-claude`,
+`--with-terminal` (see `scripts/setup.sh --help`). Re-running is safe: existing Claude Code settings win and
+only missing keys and permission rules are added (the old file is backed up).
+
 ### Remote Server (One-liner)
 
 ```bash
@@ -219,6 +234,7 @@ dotfiles/
 │   ├── vim/         # Vim/Neovim configuration
 │   ├── vscode/      # Visual Studio Code settings and extensions
 │   ├── starship/    # Starship prompt configuration and setup
+│   ├── claude/      # Claude Code user settings + CLAUDE.md notes for Linux machines
 │   └── ssh/         # SSH client configuration
 ├── terminal/        # Terminal themes and profiles
 └── templates/       # Configuration templates

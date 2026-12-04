@@ -37,6 +37,22 @@ else
     exit 1
 fi
 
+# --homelab: add a shortcut for the homelab server (ssh 83rr-poweredge), once
+if [[ "$1" == "--homelab" ]] && ! grep -qE '^Host .*\b83rr-poweredge\b' ~/.ssh/config 2>/dev/null; then
+    {
+        echo ""
+        echo "# Homelab server (added by dotfiles config/ssh/setup.sh --homelab)"
+        echo "Host 83rr-poweredge poweredge"
+        echo "    HostName 192.168.1.179"
+        echo "    User mcheli"
+        if [[ -f ~/.ssh/id_ed25519 ]]; then
+            echo "    IdentityFile ~/.ssh/id_ed25519"
+            echo "    IdentitiesOnly yes"
+        fi
+    } >> ~/.ssh/config
+    echo "✓ Added 'Host 83rr-poweredge' to ~/.ssh/config (try: ssh 83rr-poweredge)"
+fi
+
 # Set proper permissions on SSH directory and files
 chmod 700 ~/.ssh
 find ~/.ssh -type f -exec chmod 600 {} \;
