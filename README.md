@@ -190,6 +190,8 @@ python3 -I bin/bus-session-reaper uninstall  # unload and remove the LaunchAgent
 python3 -m unittest tests/test_bus_session_reaper.py
 ```
 
+Each pass also frees disk (`--no-prune` skips it): it deletes the `tmp/` scratch of jobs in `~/.claude/jobs` that are done, stopped or failed and untouched for 3 days (a `tmp/.keep` file protects one), and runs `git worktree remove` (never `--force`) on unlocked worktrees of repos in `~/repos` that have been idle for a day and whose work is in origin's default branch or was a merged PR. git refuses any worktree with changes or untracked files. Added on 2026-12-09, after these leftovers had filled the Mac mini's disk to 99%.
+
 To keep a session from being reaped, add its name (one per line) to `~/.config/bus-session-reaper/keep.txt`. Actions are logged to `~/Library/Logs/bus-session-reaper.log`; launchd output goes to `~/Library/Logs/bus-session-reaper.launchd.log`. The plist template lives in `launchd/`.
 
 ## Maintenance

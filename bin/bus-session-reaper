@@ -22,8 +22,19 @@ A job is stopped only when ALL of these hold:
 Jobs that are not bus tasks (Mark's own sessions) are never considered.
 It never runs `claude rm` or `claude purge`.
 
+Each pass also frees disk (skip with --no-prune):
+  * scratch: deletes the tmp/ folder of every job in ~/.claude/jobs whose
+    state.json says done, stopped or failed and that has not changed for
+    3 days; state.json and timeline.jsonl stay, and a tmp/.keep file
+    protects a job's scratch;
+  * worktrees: runs `git worktree remove` (never --force) on each linked
+    worktree of a repo in ~/repos that is unlocked, untouched for a day, and
+    whose commit is already in origin's default branch or whose branch is the
+    head of a merged PR (`gh pr list --state merged`). git itself refuses one with changes or
+    untracked files, so only clean, already-published work goes.
+
 Usage:
-  bus-session-reaper [--dry-run] [--verbose] [--min-age MINUTES]
+  bus-session-reaper [--dry-run] [--verbose] [--min-age MINUTES] [--no-prune]
   bus-session-reaper install      # symlink, keep.txt, LaunchAgent (every 30 min)
   bus-session-reaper uninstall    # unload and remove the LaunchAgent
 
@@ -47,6 +58,10 @@ LABEL = "com.markcheli.bus-session-reaper"
 DEFAULT_MIN_AGE_MIN = 60
 DEFAULT_KEEP_NAMES = ("ai-context-obsidian-r630",)
 STOP_TIMEOUT_S = 60
+SCRATCH_AGE_S = 3 * 86400
+WORKTREE_AGE_S = 86400
+FINISHED_STATES = ("done", "stopped", "failed")
+GIT_TIMEOUT_S = 120
 AGENTS_TIMEOUT_S = 60
 
 
@@ -74,7 +89,11 @@ class Config:
     claude_bin: str = field(default_factory=lambda: os.environ.get("CLAUDE_BIN")
                             or ("/opt/homebrew/bin/claude" if os.path.exists("/opt/homebrew/bin/claude")
                                 else (shutil.which("claude") or "claude")))
+    repos_dir: Path = field(default_factory=lambda: Path(
+        os.environ.get("BUS_SESSION_REAPER_REPOS_DIR", "~/repos")).expanduser())
     min_age_s: int = DEFAULT_MIN_AGE_MIN * 60
+    scratch_age_s: int = SCRATCH_AGE_S
+    worktree_age_s: int = WORKTREE_AGE_S
     dry_run: bool = False
     verbose: bool = False
 
@@ -334,6 +353,132 @@ def reap(cfg: Config, agents_provider: Callable[[Config], List[dict]] = run_clau
     return stopped
 
 
+# ── disk pruning ──────────────────────────────────────────────────────────
+
+
+def _dir_kb(path: Path) -> int:
+    try:
+        out = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True,
+                             timeout=GIT_TIMEOUT_S, check=False).stdout.split()
+        return int(out[0]) if out else 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 0
+
+
+def prune_job_scratch(cfg: Config, now: Optional[float] = None, out=sys.stdout) -> int:
+    """Delete tmp/ of finished jobs untouched for scratch_age_s. Returns KB freed (or freeable)."""
+    now = now if now is not None else datetime.now(timezone.utc).timestamp()
+    freed = 0
+    if not cfg.jobs_dir.is_dir():
+        return 0
+    for job in sorted(cfg.jobs_dir.iterdir()):
+        tmp = job / "tmp"
+        if not tmp.is_dir() or tmp.is_symlink() or (tmp / ".keep").exists():
+            continue
+        try:
+            state = json.loads((job / "state.json").read_text()).get("state")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if state not in FINISHED_STATES:
+            continue
+        newest = max((_mtime(p) or 0) for p in (job, job / "state.json", job / "timeline.jsonl", tmp))
+        if now - newest < cfg.scratch_age_s:
+            continue
+        kb = _dir_kb(tmp)
+        if cfg.dry_run:
+            print(f"WOULD DELETE {tmp} ({kb // 1024} MB, job {state})", file=out)
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
+            if tmp.exists():
+                log_line(cfg, f"ERROR prune scratch {tmp}: not fully removed")
+                continue
+            log_line(cfg, f"PRUNE scratch {tmp} ({kb // 1024} MB)")
+        freed += kb
+    return freed
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                          timeout=GIT_TIMEOUT_S, check=False)
+
+
+def _linked_worktrees(repo: Path) -> List[dict]:
+    """`git worktree list --porcelain`, minus the main checkout."""
+    proc = _git(repo, "worktree", "list", "--porcelain")
+    if proc.returncode != 0:
+        return []
+    items, cur = [], {}
+    for line in proc.stdout.splitlines() + [""]:
+        if not line:
+            if cur:
+                items.append(cur)
+            cur = {}
+            continue
+        key, _, val = line.partition(" ")
+        cur[key] = val or True
+    return items[1:]
+
+
+def _merged_pr_heads(repo: Path) -> set:
+    try:
+        proc = subprocess.run(["gh", "pr", "list", "--state", "merged", "--limit", "500",
+                               "--json", "headRefName", "-q", ".[].headRefName"],
+                              cwd=str(repo), capture_output=True, text=True,
+                              timeout=GIT_TIMEOUT_S, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return set(proc.stdout.split()) if proc.returncode == 0 else set()
+
+
+def prune_worktrees(cfg: Config, now: Optional[float] = None, out=sys.stdout,
+                    merged_heads: Callable[[Path], set] = _merged_pr_heads) -> int:
+    """`git worktree remove` clean, idle, merged worktrees. Returns KB freed (or freeable)."""
+    now = now if now is not None else datetime.now(timezone.utc).timestamp()
+    freed = 0
+    if not cfg.repos_dir.is_dir():
+        return 0
+    for repo in sorted(cfg.repos_dir.iterdir()):
+        if not (repo / ".git").is_dir():
+            continue
+        trees = [t for t in _linked_worktrees(repo)
+                 if "locked" not in t and "prunable" not in t and "bare" not in t]
+        if not trees:
+            continue
+        heads = None
+        for t in trees:
+            path = Path(t["worktree"])
+            gitdir = _git(path, "rev-parse", "--absolute-git-dir")
+            if gitdir.returncode != 0:
+                continue
+            gd = Path(gitdir.stdout.strip())
+            newest = max((_mtime(p) or 0) for p in (gd / "index", gd / "HEAD", gd / "logs" / "HEAD"))
+            if now - newest < cfg.worktree_age_s:
+                continue
+            head = t.get("HEAD")
+            branch = str(t.get("branch", "")).replace("refs/heads/", "")
+            default = _git(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD").stdout.strip()
+            merged = bool(head) and _git(repo, "merge-base", "--is-ancestor", head,
+                                         default or "origin/main").returncode == 0
+            if not merged:
+                if heads is None:
+                    heads = merged_heads(repo)
+                if not branch or branch not in heads:
+                    continue
+            kb = _dir_kb(path)
+            if cfg.dry_run:
+                print(f"WOULD REMOVE worktree {path} ({kb // 1024} MB)", file=out)
+                freed += kb
+                continue
+            proc = _git(repo, "worktree", "remove", str(path))
+            if proc.returncode == 0:
+                log_line(cfg, f"PRUNE worktree {path} ({kb // 1024} MB)")
+                freed += kb
+            elif cfg.verbose:
+                print(f"kept worktree {path}: {proc.stderr.strip()[:200]}", file=out)
+        _git(repo, "worktree", "prune")
+    return freed
+
+
 # ── install / uninstall ───────────────────────────────────────────────────
 
 
@@ -406,6 +551,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--verbose", "-v", action="store_true", help="also print every skipped live bus job")
     ap.add_argument("--min-age", type=int, default=DEFAULT_MIN_AGE_MIN, metavar="MINUTES",
                     help=f"result age and quiet time required before stopping (default {DEFAULT_MIN_AGE_MIN})")
+    ap.add_argument("--no-prune", action="store_true",
+                    help="skip deleting finished jobs' scratch and merged worktrees")
     args = ap.parse_args(argv)
 
     cfg = Config(min_age_s=max(0, args.min_age) * 60, dry_run=args.dry_run, verbose=args.verbose)
@@ -419,6 +566,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "uninstall":
         return uninstall()
     reap(cfg)
+    if not args.no_prune:
+        kb = prune_job_scratch(cfg) + prune_worktrees(cfg)
+        verb = "could free" if cfg.dry_run else "freed"
+        print(f"{verb} {kb / 1048576:.1f} GB (job scratch and merged worktrees)")
     return 0
 
 
