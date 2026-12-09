@@ -265,5 +265,98 @@ class TestRegistry(unittest.TestCase):
             self.assertEqual(tasks["cccc0003"].name, "c")
 
 
+class TestPrune(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.jobs = root / "jobs"
+        self.jobs.mkdir()
+        self.repos = root / "repos"
+        self.repos.mkdir()
+        self.cfg = reaper.Config(bus_homes=[], jobs_dir=self.jobs, keep_file=root / "keep.txt",
+                                 log_file=root / "log", repos_dir=self.repos,
+                                 claude_bin="/nonexistent/claude")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def job(self, name, state, age):
+        d = self.jobs / name
+        (d / "tmp" / "venv").mkdir(parents=True)
+        (d / "tmp" / "venv" / "big").write_text("x" * 4096)
+        (d / "state.json").write_text(json.dumps({"state": state}))
+        (d / "timeline.jsonl").write_text("{}\n")
+        for p in (d / "tmp" / "venv" / "big", d / "tmp" / "venv", d / "tmp", d / "state.json",
+                  d / "timeline.jsonl", d):
+            os.utime(p, (NOW - age, NOW - age))
+        return d
+
+    def test_only_old_finished_job_scratch_goes(self):
+        old_done = self.job("a", "done", 4 * 86400)
+        old_stopped = self.job("b", "stopped", 4 * 86400)
+        recent_done = self.job("c", "done", 3600)
+        old_working = self.job("d", "working", 10 * 86400)
+        old_blocked = self.job("e", "blocked", 10 * 86400)
+        kept = self.job("f", "done", 10 * 86400)
+        (kept / "tmp" / ".keep").write_text("")
+        reaper.prune_job_scratch(self.cfg, now=NOW, out=io.StringIO())
+        self.assertFalse((old_done / "tmp").exists())
+        self.assertFalse((old_stopped / "tmp").exists())
+        self.assertTrue((old_done / "state.json").exists())
+        self.assertTrue((old_done / "timeline.jsonl").exists())
+        for d in (recent_done, old_working, old_blocked, kept):
+            self.assertTrue((d / "tmp").exists(), d)
+
+    def test_dry_run_deletes_nothing(self):
+        d = self.job("a", "done", 4 * 86400)
+        self.cfg.dry_run = True
+        buf = io.StringIO()
+        reaper.prune_job_scratch(self.cfg, now=NOW, out=buf)
+        self.assertTrue((d / "tmp").exists())
+        self.assertIn("WOULD DELETE", buf.getvalue())
+
+    def git(self, cwd, *args):
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@t")
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                        "-C", str(cwd), *args], check=True, capture_output=True, env=env, timeout=60)
+
+    def make_repo(self):
+        origin = Path(self.tmp.name) / "origin.git"
+        self.git(Path(self.tmp.name), "init", "-q", "--bare", "-b", "main", str(origin))
+        repo = self.repos / "r"
+        self.git(self.repos, "clone", "-q", str(origin), "r")
+        self.git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+        self.git(repo, "push", "-q", "origin", "HEAD:main")
+        self.git(repo, "remote", "set-head", "origin", "main")
+        return repo
+
+    def test_worktrees_merged_go_unmerged_dirty_locked_stay(self):
+        repo = self.make_repo()
+        wts = {}
+        for name in ("merged", "unmerged", "dirty", "locked", "squashed"):
+            wts[name] = self.repos / f"wt-{name}"
+            self.git(repo, "worktree", "add", "-q", "-b", name, str(wts[name]))
+        for name in ("unmerged", "squashed"):
+            self.git(wts[name], "commit", "-q", "--allow-empty", "-m", name)
+        (wts["dirty"] / "scratch.txt").write_text("keep me")
+        self.git(repo, "worktree", "lock", str(wts["locked"]))
+        reaper.prune_worktrees(self.cfg, now=NOW + 10 * 86400, out=io.StringIO(),
+                               merged_heads=lambda r: {"squashed"})
+        self.assertFalse(wts["merged"].exists())
+        self.assertFalse(wts["squashed"].exists())
+        for name in ("unmerged", "dirty", "locked"):
+            self.assertTrue(wts[name].exists(), name)
+
+    def test_recently_used_worktree_stays(self):
+        import time
+        repo = self.make_repo()
+        wt = self.repos / "wt"
+        self.git(repo, "worktree", "add", "-q", "-b", "fresh", str(wt))
+        reaper.prune_worktrees(self.cfg, now=time.time(), out=io.StringIO(),
+                               merged_heads=lambda r: set())
+        self.assertTrue(wt.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
