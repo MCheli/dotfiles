@@ -1,20 +1,17 @@
-# MCheli's Dotfiles
+# dotfiles
 
-Mark Cheli's cross-platform dotfiles setup with automated installation for macOS, Linux, and remote servers. Supports both **bash** and **zsh** with shared configuration.
+Mark Cheli's shell and terminal setup, kept in one place so a new Mac, Linux desktop, server or Raspberry Pi feels the same within a few minutes. bash and zsh share one set of aliases, functions and exports; each shell adds only what is its own. It also holds a small tool for the Mac mini that runs his Claude Code sessions.
 
-## Features
+## What it sets up
 
-- **Cross-platform**: Works on macOS, Ubuntu, Debian, Fedora, Arch Linux, and Raspberry Pi
-- **Dual shell support**: Both bash and zsh configurations with shared components
-- **One-line install**: Bootstrap from any remote server
-- **Beautiful terminal**: Powerlevel10k theme for zsh, colorized prompt for bash
-- **Smart fallbacks**: Works even when dependencies aren't available
-- **SSH-aware**: Different behavior for local vs remote installations
-- **Shell choice**: Interactive prompt to choose your preferred shell
+- **Shells.** zsh with Powerlevel10k, autosuggestions and syntax highlighting; bash with Starship or a coloured fallback prompt. Starship works in both, with four styles. Shared aliases and functions in `shell/`, history and PATH settings for both.
+- **Terminal.** The Dracula theme for Terminal.app on macOS, or GNOME Terminal and Ptyxis on a Linux desktop, and the MesloLGS Nerd Font. Over SSH the GUI parts are skipped and the prompt falls back when the font or Powerlevel10k isn't there.
+- **Tools.** git (global ignore and a config template), Vim, SSH client defaults, VS Code (Dracula, the Nerd Font, a list of extensions), and Claude Code user settings and notes for Linux machines (`config/claude`).
+- **Packages.** Homebrew on macOS (installed if missing); apt, dnf, yum or pacman on Linux.
 
-## Quick Install
+## Install
 
-### Local Installation
+On a machine you work at:
 
 ```bash
 git clone https://github.com/MCheli/dotfiles.git ~/dotfiles
@@ -22,158 +19,35 @@ cd ~/dotfiles
 ./scripts/setup.sh
 ```
 
-### New Linux machine (Ubuntu desktop or server)
-
-Everything in one go, no questions: zsh as the login shell with Powerlevel10k, the shared aliases, git, vim,
-SSH defaults plus the `83rr-poweredge` shortcut, Claude Code settings and notes (`config/claude`), and on a
-desktop the Nerd Font plus Dracula colours in GNOME Terminal or Ptyxis. It asks for your password for `apt`
-and `chsh`.
+It asks which shell to use. On a new Ubuntu desktop or server, everything in one go with no questions (zsh with Powerlevel10k, the shared aliases, git, Vim, SSH defaults plus the `83rr-poweredge` shortcut, the Claude Code settings, and on a desktop the Nerd Font and Dracula colours). It asks for your password for `apt` and `chsh`:
 
 ```bash
 sudo apt-get install -y git && git clone https://github.com/MCheli/dotfiles.git ~/repos/dotfiles && ~/repos/dotfiles/scripts/setup.sh --linux-machine --git-name "Your Name" --git-email you@example.com
 ```
 
-Pieces can be picked one by one: `--shell zsh|bash|keep`, `--non-interactive`, `--with-ssh`, `--with-claude`,
-`--with-terminal` (see `scripts/setup.sh --help`). Re-running is safe: existing Claude Code settings win and
-only missing keys and permission rules are added (the old file is backed up).
+Pieces can be picked one by one: `--shell zsh|bash|keep`, `--non-interactive`, `--with-ssh`, `--with-claude`, `--with-terminal` (see `scripts/setup.sh --help`). Re-running is safe: existing Claude Code settings win and only missing keys and permission rules are added (the old file is backed up).
 
-### Remote Server (One-liner)
+On a remote server, one line clones into `~/dotfiles` and runs the setup:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/MCheli/dotfiles/main/scripts/bootstrap.sh | bash
 ```
 
-or
+Update with `scripts/update.sh`, remove with `scripts/uninstall.sh`.
 
-```bash
-wget -qO- https://raw.githubusercontent.com/MCheli/dotfiles/main/scripts/bootstrap.sh | bash
-```
+## Customizing
 
-## What's Included
-
-### Shell Configuration
-- **Bash and Zsh support** with shared configuration
-- **Enhanced prompts**: Powerlevel10k (zsh), Starship (both), or colorized fallback
-- **Starship prompt** - cross-shell compatible theming with git integration
-- **Shared aliases and functions** across both shells
-- **Autosuggestions and syntax highlighting** (zsh)
-- **Optimized history** settings for both shells
-- **Cross-platform PATH** configuration
-
-### Terminal Appearance
-- **Dracula theme** for Terminal.app (macOS)
-- **MesloLGS Nerd Font** with automatic installation
-- **Font fallbacks** for SSH sessions
-
-### Development Tools
-- **Git configuration** with useful aliases
-- **SSH client** configuration with security defaults
-- **Vim/Neovim** setup with sensible defaults
-- **Visual Studio Code** with Dracula theme, Nerd Font, and essential extensions
-- **Common aliases** and shell functions
-
-## Customization
-
-### Git Configuration
-Edit `config/git/gitconfig.template` and add your details:
-```bash
-cp config/git/gitconfig.template ~/.gitconfig
-# Edit ~/.gitconfig with your name and email
-```
-
-### Powerlevel10k Theme
-After installation, configure your prompt:
-```bash
-p10k configure
-```
-
-Save your configuration to the dotfiles:
-```bash
-cp ~/.p10k.zsh ~/dotfiles/zsh/p10k.zsh
-```
-
-### Starship Prompt
-Enhanced cross-shell prompt theming with multiple styles:
-```bash
-# Manual Starship setup (with style selection)
-bash config/starship/setup.sh
-
-# Switch styles anytime
-bash config/starship/switch-style.sh
-
-# Available styles:
-# 1) Colorful - Colorful segments like P10K rainbow
-# 2) Lean - Minimalist single-line like P10K lean
-# 3) Pure - Clean two-line like P10K pure
-# 4) Powerline - Classic powerline with arrows
-```
-
-Features:
-- Works in both bash and zsh
-- Git branch and status indicators
-- Language/runtime version display
-- Docker context awareness
-- Multiple Powerlevel10k-inspired themes
-
-### Visual Studio Code
-The setup includes optional VS Code configuration:
-```bash
-# Manual VS Code setup
-bash config/vscode/setup.sh
-
-# Skip VS Code setup
-bash config/vscode/setup.sh --skip
-
-# Force setup even on SSH sessions
-bash config/vscode/setup.sh --force
-```
-
-Features included:
-- Dracula theme with VS Code icons
-- MesloLGS Nerd Font for editor and terminal
-- Essential extensions (Python, Git, TypeScript, Docker)
-- Terminal integration with shell configuration
-
-### Shell Switching
-The setup supports both bash and zsh. During installation, you'll be prompted to choose:
-
-```bash
-# Switch shells after installation
-exec bash    # Switch to bash
-exec zsh     # Switch to zsh
-
-# Change default shell permanently
-chsh -s $(which bash)    # Set bash as default
-chsh -s $(which zsh)     # Set zsh as default
-```
-
-### Custom Aliases
-Add personal aliases to:
-- `shell/aliases.sh` for both shells
-- `~/.bashrc.local` for bash-specific settings
-- `~/.zsh_local` for zsh-specific settings
-
-## Platform-Specific Notes
-
-### macOS
-- Automatically installs Homebrew if needed
-- Configures Terminal.app with Dracula theme
-- Installs Nerd Font via Homebrew
-
-### Linux
-- Supports apt, dnf, yum, and pacman package managers
-- Installs dependencies from distribution repositories
-- Downloads Nerd Font for desktop environments
-
-### Remote Servers
-- Skips GUI-specific configurations
-- Uses fallback prompt when Powerlevel10k unavailable
-- Minimal dependencies for fast setup
+- **git:** copy `templates/gitconfig.template` to `~/.gitconfig` and fill in your name and email, or pass `--git-name` and `--git-email` to `setup.sh`.
+- **Powerlevel10k:** run `p10k configure`, then `cp ~/.p10k.zsh ~/dotfiles/zsh/p10k.zsh` to keep it.
+- **Starship:** `bash config/starship/setup.sh` to set it up, `bash config/starship/switch-style.sh` to switch between Colorful, Lean, Pure and Powerline.
+- **VS Code:** `bash config/vscode/setup.sh` (`--skip` to skip it, `--force` to run it over SSH).
+- **Your own aliases:** `shell/aliases.sh` for both shells, `~/.bashrc.local` or `~/.zsh_local` for one.
 
 ## Mac mini tools
 
 ### bus-session-reaper
-Archives finished [session-bus](https://github.com/MCheli/mac-mini-collector) sessions on the Mac mini so they don't pile up in the Claude app. Every 30 minutes a LaunchAgent runs `bin/bus-session-reaper`, which calls `claude stop <short-id>` (archive, transcript kept; the bus can still resume it) on each bus job that:
+
+Archives finished session-bus sessions (the tool that starts Claude Code sessions on the Mac mini) so they don't pile up in the Claude app. Every 30 minutes a LaunchAgent runs `bin/bus-session-reaper`, which calls `claude stop <short-id>` (archive, transcript kept; the bus can still resume it) on each bus job that:
 
 - is recorded in a bus registry (`~/.session-bus-remote` or `~/.session-bus`) and has a written `.result.md`;
 - is live, idle and `done` in `claude agents --json` (never working, busy, blocked or waiting on a prompt);
@@ -194,79 +68,35 @@ Each pass also frees disk (`--no-prune` skips it): it deletes the `tmp/` scratch
 
 To keep a session from being reaped, add its name (one per line) to `~/.config/bus-session-reaper/keep.txt`. Actions are logged to `~/Library/Logs/bus-session-reaper.log`; launchd output goes to `~/Library/Logs/bus-session-reaper.launchd.log`. The plist template lives in `launchd/`.
 
-## Maintenance
-
-### Update Everything
-```bash
-~/dotfiles/scripts/update.sh
-```
-
-### Reinstall
-```bash
-cd ~/dotfiles
-git pull
-./scripts/setup.sh
-```
-
-### Uninstall
-```bash
-~/dotfiles/scripts/uninstall.sh
-```
-
-## Directory Structure
+## Layout
 
 ```
 dotfiles/
+├── install.sh       # Runs scripts/setup.sh
+├── scripts/         # setup, bootstrap, update, uninstall, terminal themes
+├── shell/           # Shared by bash and zsh: aliases, functions, exports
+├── bash/            # bashrc, bash_profile
+├── zsh/             # zshrc, aliases, functions, p10k.zsh
+├── config/          # git, vim, vscode, starship, claude, ssh
+├── terminal/        # Dracula profile for Terminal.app
+├── templates/       # gitconfig and ssh_config templates
 ├── bin/             # Tools installed to ~/.local/bin (bus-session-reaper)
 ├── launchd/         # LaunchAgent templates for the Mac mini
-├── tests/           # Unit tests (python3 -m unittest tests/...)
-├── scripts/          # Installation and maintenance scripts
-├── shell/           # Shared shell configuration (bash + zsh)
-│   ├── aliases.sh   # Common aliases for both shells
-│   ├── functions.sh # Utility functions for both shells
-│   └── exports.sh   # Environment variables and PATH
-├── bash/            # Bash-specific configuration
-│   ├── bashrc       # Bash interactive shell config
-│   └── bash_profile # Bash login shell config
-├── zsh/             # Zsh-specific configuration
-│   ├── zshrc        # Zsh interactive shell config
-│   └── p10k.zsh     # Powerlevel10k theme settings
-├── config/          # Application configurations
-│   ├── git/         # Git configuration and templates
-│   ├── vim/         # Vim/Neovim configuration
-│   ├── vscode/      # Visual Studio Code settings and extensions
-│   ├── starship/    # Starship prompt configuration and setup
-│   ├── claude/      # Claude Code user settings + CLAUDE.md notes for Linux machines
-│   └── ssh/         # SSH client configuration
-├── terminal/        # Terminal themes and profiles
-└── templates/       # Configuration templates
+└── tests/           # Unit tests (python3 -m unittest tests/...)
 ```
 
 ## Troubleshooting
 
-### Font Issues
-If you see broken characters:
-1. Ensure a Nerd Font is installed on your **local** machine (not the server)
-2. Set your terminal to use "MesloLGS Nerd Font Mono"
-3. For SSH connections, the font is rendered locally
+- **Broken characters in the prompt:** the Nerd Font has to be installed on the machine you type at, not the server. Set the terminal font to "MesloLGS Nerd Font Mono".
+- **zsh isn't the login shell:** `chsh -s $(which zsh)`.
+- **Permission errors:** `sudo chown -R $(whoami) ~/dotfiles` and `chmod +x ~/dotfiles/scripts/*.sh`.
 
-### Permission Errors
-If you get permission errors during installation:
-```bash
-sudo chown -R $(whoami) ~/dotfiles
-chmod +x ~/dotfiles/scripts/*.sh
-```
+## Related
 
-### Shell Not Changed
-If zsh doesn't become your default shell:
-```bash
-chsh -s $(which zsh)
-```
+- [83rr-poweredge](https://github.com/MCheli/83rr-poweredge): the homelab server that the `83rr-poweredge` SSH shortcut and the Claude Code notes point to.
 
-## Contributing
-
-Feel free to fork this repository and customize it for your own needs. The setup scripts are designed to be modular and easy to modify.
-
-## License
+Fork it and change what you like; the setup scripts are split by tool so they're easy to edit.
 
 This dotfiles configuration is released under the MIT License.
+
+Built by [Mark Cheli](https://www.markcheli.com/projects#dotfiles).
