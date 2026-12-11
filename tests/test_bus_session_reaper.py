@@ -350,6 +350,58 @@ class TestPrune(unittest.TestCase):
         for name in ("unmerged", "dirty", "locked"):
             self.assertTrue(wts[name].exists(), name)
 
+    def _perm_wt(self, repo, name, lock_pid=None):
+        wt = repo / ".claude" / "worktrees" / f"session-bus+perm-check-{name}"
+        self.git(repo, "worktree", "add", "-q", "-b", f"worktree-session-bus+perm-check-{name}", str(wt))
+        (wt / "perm-check.txt").write_text("ok")
+        if lock_pid is not None:
+            self.git(repo, "worktree", "lock", "--reason",
+                     f"claude session session-bus/perm-check-{name} (pid {lock_pid} start Fri Dec 11 01:21:20 2026)",
+                     str(wt))
+        return wt
+
+    def test_perm_check_worktrees_of_ended_sessions_go(self):
+        repo = self.make_repo()
+        gone = self._perm_wt(repo, "gone", lock_pid=111)
+        unlocked = self._perm_wt(repo, "unlocked")
+        running = self._perm_wt(repo, "running", lock_pid=222)
+        extra = self._perm_wt(repo, "extra", lock_pid=111)
+        (extra / "other.txt").write_text("keep me")
+        unique = self._perm_wt(repo, "unique", lock_pid=111)
+        self.git(unique, "commit", "-q", "--allow-empty", "-m", "unique")
+        other = self.repos / "wt-mine"
+        self.git(repo, "worktree", "add", "-q", "-b", "mine", str(other))
+        self.git(repo, "worktree", "lock", "--reason", "Mark's", str(other))
+        manual = self._perm_wt(repo, "manual")
+        self.git(repo, "worktree", "lock", "--reason", "keep this one", str(manual))
+        reaper.prune_perm_check_worktrees(self.cfg, now=NOW + 10 * 86400, out=io.StringIO(),
+                                          pid_alive=lambda pid: pid == 222)
+        self.assertFalse(gone.exists())
+        self.assertFalse(unlocked.exists())
+        for wt in (running, extra, unique, other, manual):
+            self.assertTrue(wt.exists(), wt.name)
+        branches = subprocess.run(["git", "-C", str(repo), "branch", "--list"], capture_output=True,
+                                  text=True, check=True).stdout
+        self.assertNotIn("perm-check-gone", branches)
+        self.assertIn("perm-check-unique", branches)
+        listed = subprocess.run(["git", "-C", str(repo), "worktree", "list"], capture_output=True,
+                                text=True, check=True).stdout
+        self.assertNotIn("perm-check-gone", listed)
+
+    def test_perm_check_dry_run_and_recent_stay(self):
+        import time
+        repo = self.make_repo()
+        wt = self._perm_wt(repo, "x", lock_pid=111)
+        buf = io.StringIO()
+        self.cfg.dry_run = True
+        reaper.prune_perm_check_worktrees(self.cfg, now=NOW + 10 * 86400, out=buf, pid_alive=lambda p: False)
+        self.cfg.dry_run = False
+        self.assertTrue(wt.exists())
+        self.assertIn("WOULD REMOVE perm-check worktree", buf.getvalue())
+        reaper.prune_perm_check_worktrees(self.cfg, now=time.time(), out=io.StringIO(),
+                                          pid_alive=lambda p: False)
+        self.assertTrue(wt.exists())
+
     def test_recently_used_worktree_stays(self):
         import time
         repo = self.make_repo()
