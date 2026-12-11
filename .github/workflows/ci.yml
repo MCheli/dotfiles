@@ -17,15 +17,14 @@ concurrency:
 jobs:
   tests:
     name: Unit tests
-    # No test needs macOS (launchctl is never called), so Linux is enough.
-    runs-on: ubuntu-latest
+    # bin/ runs on the Mac's /usr/bin/python3 (3.9), which no Linux runner
+    # offers any more; a macOS runner has that exact interpreter. The repo is
+    # public, so its minutes are free.
+    runs-on: macos-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The Mac's system python3 (/usr/bin/python3, 3.9), which bin/ targets.
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.9"
-      - run: python -m unittest discover -s tests -p 'test_*.py' -v
+      - run: /usr/bin/python3 --version
+      - run: /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py' -v
