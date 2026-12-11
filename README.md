@@ -93,7 +93,7 @@ python3 -m unittest tests/test_claude_health.py
 launchctl list | grep claude-health        # is it loaded?
 ```
 
-The installed LaunchAgent runs `/usr/bin/python3 -I /Users/mcheli-mini/repos/dotfiles/bin/claude-health` from the main checkout, so `git pull` there updates it. Logs and state live in `~/Library/Logs/claude-health/` (`claude-health.log` one line per pass and per push, `launchd.log` the full output, `state.json` what is failing and when it was last pushed, plus current warnings).
+The installed LaunchAgent runs `/usr/bin/python3 -I /Users/mcheli-mini/repos/dotfiles/bin/claude-health` from the main checkout, so `git pull` there updates it. Logs and state live in `~/Library/Logs/claude-health/` (`claude-health.log` one line per pass and per push, `launchd.log` the full output, `state.json` what is failing and when it was last pushed, plus current warnings, `last-run.json` every check's result from the latest pass, which the session-dispatch status page shows).
 
 ## Layout
 
