@@ -22,7 +22,7 @@
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>HOME</key><string>@HOME@</string>
     <key>LANG</key><string>en_US.UTF-8</string>
-    <key>CLAUDE_BIN</key><string>/opt/homebrew/bin/claude</string>
+    <key>CLAUDE_BIN</key><string>@HOME@/.local/bin/claude</string>
   </dict>
   <key>WorkingDirectory</key><string>@HOME@</string>
   <key>StandardOutPath</key><string>@HOME@/Library/Logs/bus-session-reaper.launchd.log</string>

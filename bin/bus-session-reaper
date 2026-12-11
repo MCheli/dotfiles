@@ -63,6 +63,8 @@ WORKTREE_AGE_S = 86400
 FINISHED_STATES = ("done", "stopped", "failed")
 GIT_TIMEOUT_S = 120
 AGENTS_TIMEOUT_S = 60
+# Anthropic's native installer (the Homebrew cask was retired on 2026-12-10).
+NATIVE_CLAUDE = str(Path("~/.local/bin/claude").expanduser())
 
 
 # ── configuration ─────────────────────────────────────────────────────────
@@ -87,7 +89,7 @@ class Config:
     log_file: Path = field(default_factory=lambda: Path(
         os.environ.get("BUS_SESSION_REAPER_LOG", "~/Library/Logs/bus-session-reaper.log")).expanduser())
     claude_bin: str = field(default_factory=lambda: os.environ.get("CLAUDE_BIN")
-                            or ("/opt/homebrew/bin/claude" if os.path.exists("/opt/homebrew/bin/claude")
+                            or (NATIVE_CLAUDE if os.path.exists(NATIVE_CLAUDE)
                                 else (shutil.which("claude") or "claude")))
     repos_dir: Path = field(default_factory=lambda: Path(
         os.environ.get("BUS_SESSION_REAPER_REPOS_DIR", "~/repos")).expanduser())
@@ -521,11 +523,13 @@ def install(cfg: Config, repo_script: Path, plist_template: Path, out=sys.stdout
     if proc.returncode != 0:
         print(f"launchctl bootstrap failed: {proc.stderr.strip() or proc.stdout.strip()}", file=sys.stderr)
         return 1
-    shown = _launchctl("print", f"{domain}/{LABEL}")
+    # `launchctl list <label>`, never `launchctl print`: print dumps the whole gui
+    # domain's environment, which can include tokens.
+    shown = _launchctl("list", LABEL)
     loaded = shown.returncode == 0
     print(f"LaunchAgent {LABEL} {'loaded' if loaded else 'NOT loaded'} in {domain}", file=out)
     for line in shown.stdout.splitlines():
-        if any(k in line for k in ("state =", "run interval", "program =", "last exit")):
+        if any(k in line for k in ('"PID"', '"LastExitStatus"', '"Program"')):
             print("  " + line.strip(), file=out)
     return 0 if loaded else 1
 

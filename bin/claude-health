@@ -13,9 +13,16 @@ Checks, each with its own timeout (macOS has no `timeout` command):
   daemon           exactly one `claude daemon run` process, its parent is
                    launchd (pid 1) and it is com.markcheli.claude-daemon's pid
   lan-node         TCP connect to 192.168.1.179:443 from /opt/homebrew/bin/node
+                   (warning only, never pushed: see below)
   lan-self         the same connect from this script's own python
   github           `gh api user` returns a login
   disk             free space on / above 10%
+
+lan-node is a warning: under launchd, Homebrew node started outside a Claude
+session has no Local Network permission and always gets EHOSTUNREACH, while
+node children of Claude sessions do reach the LAN. The daemon check covers the
+Dec 9 failure, so lan-node runs, is logged and is kept in state.json under
+"warnings", but never pushes (neither "failed" nor "recovered").
 
 Alerts: one ntfy push (priority 4) listing what failed, in plain words. A
 failing check is pushed again at most once an hour while it keeps failing;
@@ -78,6 +85,7 @@ MIN_FREE_PCT = 10.0
 REPEAT_S = 3600
 HEAL_EVERY_S = 3600
 TEST_TITLE = "Mac mini health check test"
+WARN_ONLY = frozenset({"lan-node"})  # logged and kept in state.json, never pushed
 
 
 @dataclass
@@ -439,6 +447,24 @@ def plan_pushes(results: List[Result], state: dict, now: float, heal_note: Optio
     return pushes, {**state, "checks": checks}
 
 
+def record_warnings(state: dict, results: List[Result], now: float) -> dict:
+    """Pure: keep warn-only checks under "warnings" (failing ones only) and drop them from
+    "checks", so an old alert entry for one is cleared quietly, without a "recovered" push."""
+    checks = {n: v for n, v in (state.get("checks") or {}).items() if n not in WARN_ONLY}
+    old = state.get("warnings") or {}
+    warnings = {}
+    for r in results:
+        if r.name in WARN_ONLY and not r.ok:
+            since = (old.get(r.name) or {}).get("since") or ((state.get("checks") or {}).get(r.name) or {}).get("since")
+            warnings[r.name] = {"since": since or now, "detail": r.detail}
+    new = {**state, "checks": checks}
+    if warnings:
+        new["warnings"] = warnings
+    else:
+        new.pop("warnings", None)
+    return new
+
+
 def apply_sent(state: dict, kind: str, names: List[str], now: float) -> dict:
     checks = dict(state.get("checks") or {})
     if kind == "fail":
@@ -501,15 +527,22 @@ def one_pass(cfg: Config, runner=run, pusher: Optional[Pusher] = None, now: Opti
                          + ("It is healthy now." if again.ok else f"Still wrong: {again.detail}"))
             log_line(cfg, f"HEAL {steps} -> {'ok' if again.ok else 'still failing'}")
 
+    alerting = [r for r in results if r.name not in WARN_ONLY]
+    warned = [r for r in results if r.name in WARN_ONLY and not r.ok]
     for r in results:
-        print(f"{'ok  ' if r.ok else 'FAIL'} {r.name:15} {r.detail}", file=out)
-    failed = [r for r in results if not r.ok]
-    log_line(cfg, "PASS all checks" if not failed else
-             "FAIL " + "; ".join(f"{r.name}: {r.detail}" for r in failed))
+        tag = "ok  " if r.ok else ("WARN" if r.name in WARN_ONLY else "FAIL")
+        print(f"{tag} {r.name:15} {r.detail}", file=out)
+    failed = [r for r in alerting if not r.ok]
+    line = ("PASS all alerting checks" if not failed else
+            "FAIL " + "; ".join(f"{r.name}: {r.detail}" for r in failed))
+    if warned:
+        line += "; WARN " + "; ".join(f"{r.name}: {r.detail}" for r in warned)
+    log_line(cfg, line)
 
+    state = record_warnings(state, results, now)
     if heal_note:
         print(heal_note, file=out)
-    pushes, state = plan_pushes(results, state, now, heal_note, healed)
+    pushes, state = plan_pushes(alerting, state, now, heal_note, healed)
     for kind, title, message, priority, tags, names in pushes:
         if cfg.dry_run:
             print(f"would push [{priority}] {title}: {message}", file=out)

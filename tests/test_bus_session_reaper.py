@@ -360,5 +360,15 @@ class TestPrune(unittest.TestCase):
         self.assertTrue(wt.exists())
 
 
+class PlistTemplateTests(unittest.TestCase):
+    def test_claude_bin_is_the_native_install(self):
+        import plistlib
+        tpl = Path(__file__).resolve().parent.parent / "launchd" / "com.markcheli.bus-session-reaper.plist.in"
+        text = tpl.read_text().replace("@HOME@", "/Users/x").replace("@SCRIPT@", "/Users/x/.local/bin/r")
+        data = plistlib.loads(text.encode())
+        self.assertEqual(data["EnvironmentVariables"]["CLAUDE_BIN"], "/Users/x/.local/bin/claude")
+        self.assertNotIn("/opt/homebrew/bin/claude", text)
+
+
 if __name__ == "__main__":
     unittest.main()

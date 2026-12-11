@@ -74,7 +74,8 @@ A 15-minute health check for Claude Code on the Mac mini, added on 2026-12-10 af
 
 - `claude --version` and `claude auth status` (logged in) answer within 20 s, `claude agents --json` within 25 s;
 - exactly one `claude daemon run` process, its parent is launchd (pid 1) and it is `com.markcheli.claude-daemon`'s pid (`launchctl list`);
-- a TCP connect to 192.168.1.179:443 from `/opt/homebrew/bin/node` and from the script's own python (the Local Network permission check);
+- a TCP connect to 192.168.1.179:443 from the script's own python (`lan-self`, the Local Network permission check);
+- the same connect from `/opt/homebrew/bin/node` (`lan-node`), as a **warning only**: under launchd, Homebrew node started outside a Claude session has no Local Network permission and always gets `EHOSTUNREACH`, while node children of Claude sessions do reach the LAN. It is logged (`WARN lan-node: …`) and kept under `warnings` in `state.json`, but never pushed; the daemon check covers the Dec 9 failure;
 - `gh api user` returns a login;
 - more than 10% free on `/`.
 
@@ -92,7 +93,7 @@ python3 -m unittest tests/test_claude_health.py
 launchctl list | grep claude-health        # is it loaded?
 ```
 
-The installed LaunchAgent runs `/usr/bin/python3 -I /Users/mcheli-mini/repos/dotfiles/bin/claude-health` from the main checkout, so `git pull` there updates it. Logs and state live in `~/Library/Logs/claude-health/` (`claude-health.log` one line per pass and per push, `launchd.log` the full output, `state.json` what is failing and when it was last pushed).
+The installed LaunchAgent runs `/usr/bin/python3 -I /Users/mcheli-mini/repos/dotfiles/bin/claude-health` from the main checkout, so `git pull` there updates it. Logs and state live in `~/Library/Logs/claude-health/` (`claude-health.log` one line per pass and per push, `launchd.log` the full output, `state.json` what is failing and when it was last pushed, plus current warnings).
 
 ## Layout
 

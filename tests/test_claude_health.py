@@ -133,7 +133,7 @@ class CheckTests(Harness):
         self.assertTrue(ch.check_daemon(self.cfg, runner).ok)
 
     def test_two_daemons(self):
-        ps = PS_OK + " 9999  4242 /opt/homebrew/bin/claude daemon run\n"
+        ps = PS_OK + " 9999  4242 /Users/mcheli-mini/.local/share/claude/versions/2.1.300 daemon run\n"
         runner = FakeRunner({**healthy_answers(self.cfg), (ch.PS,): ok(ps)})
         r = ch.check_daemon(self.cfg, runner)
         self.assertFalse(r.ok)
@@ -227,6 +227,36 @@ class AlertTests(Harness):
         self.pass_({"disk": "low"})
         self.assertEqual(self.pushes, [])
         self.assertFalse(self.cfg.state_file.exists())
+
+    def test_lan_node_is_a_warning_only(self):
+        fail = {"lan-node": "node could not connect to 192.168.1.179:443: EHOSTUNREACH"}
+        self.assertEqual(self.pass_(fail, now=NOW), 0)
+        self.pass_(fail, now=NOW + 3600)
+        self.assertEqual(self.pushes, [])
+        state = json.loads(self.cfg.state_file.read_text())
+        self.assertNotIn("lan-node", state["checks"])
+        self.assertIn("EHOSTUNREACH", state["warnings"]["lan-node"]["detail"])
+        self.assertEqual(state["warnings"]["lan-node"]["since"], NOW)
+        log = self.cfg.log_file.read_text()
+        self.assertIn("PASS all alerting checks; WARN lan-node:", log)
+        self.pass_(now=NOW + 4500)
+        self.assertEqual(self.pushes, [])
+        self.assertNotIn("warnings", json.loads(self.cfg.state_file.read_text()))
+
+    def test_lan_self_still_alerts(self):
+        self.assertEqual(self.pass_({"lan-self": "No route to host"}), 1)
+        self.assertEqual(len(self.pushes), 1)
+
+    def test_old_lan_node_alert_is_cleared_without_recovered_push(self):
+        self.cfg.log_dir.mkdir(parents=True)
+        self.cfg.state_file.write_text(json.dumps({"checks": {"lan-node": {
+            "detail": "EHOSTUNREACH", "last_push": NOW - 600, "since": NOW - 600}}}))
+        self.pass_({"lan-node": "EHOSTUNREACH"}, now=NOW)
+        state = json.loads(self.cfg.state_file.read_text())
+        self.assertEqual(state["checks"], {})
+        self.assertEqual(state["warnings"]["lan-node"]["since"], NOW - 600)
+        self.pass_(now=NOW + 900)
+        self.assertEqual(self.pushes, [])
 
     def test_test_push(self):
         self.assertEqual(ch.send_test_push(self.cfg, pusher=self.pusher, out=io.StringIO()), 0)
