@@ -1,0 +1,594 @@
+#!/usr/bin/python3 -I
+"""claude-health: a 15-minute health check for Claude Code on the Mac mini.
+
+Why: on 2026-12-09 a Homebrew upgrade left the Claude daemon running without
+Local Network permission, and on 2026-12-10 the Claude CLI hung for 12 hours.
+Nobody noticed until Mark asked. This runs from a LaunchAgent every 15 minutes
+and pushes to Mark's phone (ntfy topic homelab) when something is wrong.
+
+Checks, each with its own timeout (macOS has no `timeout` command):
+  claude-version   `claude --version` answers within 20 s
+  claude-auth      `claude auth status` answers within 20 s and says loggedIn
+  claude-agents    `claude agents --json` answers within 25 s with a JSON list
+  daemon           exactly one `claude daemon run` process, its parent is
+                   launchd (pid 1) and it is com.markcheli.claude-daemon's pid
+  lan-node         TCP connect to 192.168.1.179:443 from /opt/homebrew/bin/node
+  lan-self         the same connect from this script's own python
+  github           `gh api user` returns a login
+  disk             free space on / above 10%
+
+Alerts: one ntfy push (priority 4) listing what failed, in plain words. A
+failing check is pushed again at most once an hour while it keeps failing;
+when it passes again one "recovered" push (priority 2). Nothing on success.
+The token is read with ~/.local/bin/agent-op (1Password Agents, item
+"ntfy alerts publish token") only when a push is due, and handed to
+/usr/bin/curl in a mode-600 header file (never argv, never logged).
+/usr/bin/curl is Apple's, so it works even when Local Network permission is
+broken for Homebrew binaries.
+
+Self-heal (daemon only): if the daemon is not launchd's (more than one, parent
+not pid 1, or not the LaunchAgent's pid) and `claude agents --json` shows no
+session in state "working", it runs `claude daemon stop --any` and
+`launchctl kickstart -k gui/<uid>/com.markcheli.claude-daemon`, at most once an
+hour, and says so in the push. If sessions are working it only alerts.
+
+Usage:
+  claude-health                 # one pass (what the LaunchAgent runs)
+  claude-health --dry-run       # run the checks and print; no push, no heal, no state
+  claude-health --test-push     # send one low-priority push "Mac mini health check test"
+  claude-health install         # write the LaunchAgent and bootstrap it into gui/<uid>
+  claude-health uninstall       # boot it out and remove the plist
+
+Python 3 standard library only; runs on the macOS system python (3.9).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+LABEL = "com.markcheli.claude-health"
+DAEMON_LABEL = "com.markcheli.claude-daemon"
+HOME = Path(os.environ.get("HOME") or str(Path.home()))
+CLAUDE = "/Users/mcheli-mini/.local/bin/claude"
+NODE = "/opt/homebrew/bin/node"
+GH = "/opt/homebrew/bin/gh"
+CURL = "/usr/bin/curl"
+PS = "/bin/ps"
+LAUNCHCTL = "/bin/launchctl"
+AGENT_OP = "/Users/mcheli-mini/.local/bin/agent-op"
+NTFY_TOKEN_REF = "op://Agents/ntfy alerts publish token/credential"
+NTFY_URLS = ("http://192.168.1.179:30105/", "https://ntfy.markcheli.com/")
+NTFY_TOPIC = "homelab"
+LAN_HOST, LAN_PORT = "192.168.1.179", 443
+MIN_FREE_PCT = 10.0
+REPEAT_S = 3600
+HEAL_EVERY_S = 3600
+TEST_TITLE = "Mac mini health check test"
+
+
+@dataclass
+class Config:
+    """Every path and binary can be overridden, which is how the tests run."""
+
+    claude: str = field(default_factory=lambda: os.environ.get("CLAUDE_HEALTH_CLAUDE", CLAUDE))
+    node: str = NODE
+    gh: str = GH
+    log_dir: Path = field(default_factory=lambda: Path(
+        os.environ.get("CLAUDE_HEALTH_LOG_DIR", str(HOME / "Library" / "Logs" / "claude-health"))))
+    uid: int = field(default_factory=os.getuid)
+    lan_host: str = LAN_HOST
+    lan_port: int = LAN_PORT
+    disk_path: str = "/"
+    dry_run: bool = False
+
+    @property
+    def state_file(self) -> Path:
+        return self.log_dir / "state.json"
+
+    @property
+    def log_file(self) -> Path:
+        return self.log_dir / "claude-health.log"
+
+
+# ── running commands with a hard timeout ──────────────────────────────────
+
+
+@dataclass
+class Run:
+    rc: Optional[int]  # None when it timed out or could not start
+    out: str
+    err: str
+    timed_out: bool = False
+    seconds: float = 0.0
+
+
+def run(argv: List[str], timeout: float, stdin: Optional[str] = None) -> Run:
+    """Run argv in its own process group; on timeout kill the whole group (a hung
+    claude leaves children behind otherwise)."""
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+    except OSError as exc:
+        return Run(None, "", f"could not start: {exc}", seconds=0.0)
+    try:
+        out, err = proc.communicate(input=stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            out, err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+        return Run(None, out or "", err or "", timed_out=True, seconds=time.monotonic() - started)
+    return Run(proc.returncode, out or "", err or "", seconds=time.monotonic() - started)
+
+
+def _last_line(text: str, limit: int = 160) -> str:
+    lines = [l.strip() for l in (text or "").strip().splitlines() if l.strip()]
+    return lines[-1][:limit] if lines else ""
+
+
+# ── checks ────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class Result:
+    name: str
+    ok: bool
+    detail: str  # plain words, safe to push (no secrets, no emails)
+
+
+def _cmd_problem(what: str, r: Run, limit: float) -> Optional[str]:
+    if r.timed_out:
+        return f"{what} did not answer within {int(limit)} s (hung?)"
+    if r.rc is None:
+        return f"{what} could not start: {_last_line(r.err)}"
+    if r.rc != 0:
+        tail = _last_line(r.err) or _last_line(r.out)
+        return f"{what} exited {r.rc}" + (f": {tail}" if tail else "")
+    return None
+
+
+def check_claude_version(cfg: Config, runner=run) -> Result:
+    r = runner([cfg.claude, "--version"], 20)
+    bad = _cmd_problem("`claude --version`", r, 20)
+    if bad:
+        return Result("claude-version", False, bad)
+    return Result("claude-version", True, r.out.strip()[:80] or "ok")
+
+
+def check_claude_auth(cfg: Config, runner=run) -> Result:
+    r = runner([cfg.claude, "auth", "status"], 20)
+    bad = _cmd_problem("`claude auth status`", r, 20)
+    if bad:
+        return Result("claude-auth", False, bad)
+    try:
+        data = json.loads(r.out)
+    except ValueError:
+        return Result("claude-auth", False, "`claude auth status` did not return JSON")
+    if not data.get("loggedIn"):
+        return Result("claude-auth", False, "Claude Code is not logged in (`claude auth status`)")
+    return Result("claude-auth", True, f"logged in ({data.get('authMethod', '?')})")
+
+
+def check_claude_agents(cfg: Config, runner=run) -> Tuple[Result, Optional[list]]:
+    r = runner([cfg.claude, "agents", "--json"], 25)
+    bad = _cmd_problem("`claude agents --json`", r, 25)
+    if bad:
+        return Result("claude-agents", False, bad), None
+    try:
+        data = json.loads(r.out or "[]")
+    except ValueError:
+        return Result("claude-agents", False, "`claude agents --json` did not return JSON"), None
+    if not isinstance(data, list):
+        return Result("claude-agents", False, "`claude agents --json` did not return a list"), None
+    working = sum(1 for j in data if isinstance(j, dict) and j.get("state") == "working")
+    return Result("claude-agents", True, f"{len(data)} session(s), {working} working"), data
+
+
+_DAEMON_RE = re.compile(r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+daemon\s+run(\s|$)")
+
+
+def find_daemons(ps_out: str) -> List[Tuple[int, int]]:
+    """(pid, ppid) of every `<...claude...> daemon run` process in `ps -axo pid=,ppid=,args=` output."""
+    found = []
+    for line in ps_out.splitlines():
+        m = _DAEMON_RE.match(line)
+        if m and "claude" in m.group(3):
+            found.append((int(m.group(1)), int(m.group(2))))
+    return found
+
+
+def launchd_pid(cfg: Config, label: str = DAEMON_LABEL, runner=run) -> Optional[int]:
+    """The pid launchd has for a job, from `launchctl list <label>` (never `launchctl print`)."""
+    r = runner([LAUNCHCTL, "list", label], 10)
+    if r.rc != 0:
+        return None
+    m = re.search(r'"PID"\s*=\s*(\d+);', r.out)
+    return int(m.group(1)) if m else None
+
+
+def check_daemon(cfg: Config, runner=run) -> Result:
+    r = runner([PS, "-axo", "pid=,ppid=,args="], 10)
+    bad = _cmd_problem("`ps`", r, 10)
+    if bad:
+        return Result("daemon", False, bad)
+    daemons = find_daemons(r.out)
+    lpid = launchd_pid(cfg, runner=runner)
+    if not daemons:
+        return Result("daemon", False, "no `claude daemon run` process is running")
+    if len(daemons) > 1:
+        pids = ", ".join(f"{p} (parent {pp})" for p, pp in daemons)
+        return Result("daemon", False, f"{len(daemons)} Claude daemons are running: {pids}; there should be one")
+    pid, ppid = daemons[0]
+    if ppid != 1:
+        return Result("daemon", False,
+                      f"the Claude daemon (pid {pid}) was not started by launchd (parent pid {ppid})")
+    if lpid is None:
+        return Result("daemon", False,
+                      f"the Claude daemon (pid {pid}) runs, but LaunchAgent {DAEMON_LABEL} has no pid")
+    if lpid != pid:
+        return Result("daemon", False,
+                      f"the Claude daemon (pid {pid}) is not {DAEMON_LABEL}'s (launchd has pid {lpid})")
+    return Result("daemon", True, f"pid {pid} under launchd")
+
+
+NODE_CONNECT_JS = (
+    "const [h,p]=process.argv.slice(1);"
+    "const s=require('net').connect({host:h,port:+p});"
+    "s.setTimeout(5000);"
+    "s.on('connect',()=>{s.destroy();process.exit(0)});"
+    "s.on('timeout',()=>{console.error('timed out');process.exit(2)});"
+    "s.on('error',e=>{console.error(e.code||e.message);process.exit(3)});"
+)
+
+
+def check_lan_node(cfg: Config, runner=run) -> Result:
+    r = runner([cfg.node, "-e", NODE_CONNECT_JS, cfg.lan_host, str(cfg.lan_port)], 15)
+    where = f"{cfg.lan_host}:{cfg.lan_port}"
+    if r.timed_out:
+        return Result("lan-node", False, f"node could not connect to {where}: no answer in 15 s")
+    if r.rc != 0:
+        why = _last_line(r.err) or f"exit {r.rc}"
+        hint = " (Local Network permission for Homebrew node?)" if "EHOSTUNREACH" in why or "EPERM" in why else ""
+        return Result("lan-node", False, f"node could not connect to {where}: {why}{hint}")
+    return Result("lan-node", True, f"node reached {where}")
+
+
+def check_lan_self(cfg: Config, connector=socket.create_connection) -> Result:
+    where = f"{cfg.lan_host}:{cfg.lan_port}"
+    try:
+        s = connector((cfg.lan_host, cfg.lan_port), 5)
+        s.close()
+    except OSError as exc:
+        why = exc.strerror or str(exc) or exc.__class__.__name__
+        return Result("lan-self", False, f"the health check itself could not connect to {where}: {why}")
+    return Result("lan-self", True, f"reached {where}")
+
+
+def check_github(cfg: Config, runner=run) -> Result:
+    r = runner([cfg.gh, "api", "user", "--jq", ".login"], 20)
+    bad = _cmd_problem("`gh api user`", r, 20)
+    if bad:
+        return Result("github", False, bad)
+    login = r.out.strip()
+    if not login:
+        return Result("github", False, "`gh api user` returned no login (signed out of GitHub?)")
+    return Result("github", True, f"GitHub login {login}")
+
+
+def check_disk(cfg: Config, usage=shutil.disk_usage) -> Result:
+    try:
+        u = usage(cfg.disk_path)
+    except OSError as exc:
+        return Result("disk", False, f"could not read free space on {cfg.disk_path}: {exc}")
+    pct = 100.0 * u.free / u.total if u.total else 0.0
+    gb = u.free / 1e9
+    if pct <= MIN_FREE_PCT:
+        return Result("disk", False, f"only {pct:.1f}% free on {cfg.disk_path} ({gb:.1f} GB); needs more than {MIN_FREE_PCT:.0f}%")
+    return Result("disk", True, f"{pct:.0f}% free ({gb:.0f} GB)")
+
+
+# ── self-heal ─────────────────────────────────────────────────────────────
+
+
+def heal_daemon(cfg: Config, runner=run) -> str:
+    """Stop every daemon and let launchd start its own. Returns what happened, in plain words."""
+    stop = runner([cfg.claude, "daemon", "stop", "--any"], 30)
+    kick = runner([LAUNCHCTL, "kickstart", "-k", f"gui/{cfg.uid}/{DAEMON_LABEL}"], 30)
+    steps = []
+    steps.append("`claude daemon stop --any` " + ("ok" if stop.rc == 0 else
+                 ("timed out" if stop.timed_out else f"exited {stop.rc}")))
+    steps.append("`launchctl kickstart -k` " + ("ok" if kick.rc == 0 else
+                 ("timed out" if kick.timed_out else f"exited {kick.rc}")))
+    return "; ".join(steps)
+
+
+def daemon_heal_wanted(daemon: Result) -> bool:
+    """Heal only when a daemon runs but isn't launchd's: more than one, wrong parent, wrong pid."""
+    if daemon.ok:
+        return False
+    d = daemon.detail
+    return ("Claude daemons are running" in d or "was not started by launchd" in d
+            or ("is not " + DAEMON_LABEL) in d)
+
+
+# ── state and pushes ──────────────────────────────────────────────────────
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def log_line(cfg: Config, text: str) -> None:
+    try:
+        cfg.log_dir.mkdir(parents=True, exist_ok=True)
+        with cfg.log_file.open("a", encoding="utf-8") as fh:
+            fh.write(f"{_now_iso()} {text}\n")
+    except OSError:
+        pass
+
+
+def load_state(cfg: Config) -> dict:
+    try:
+        data = json.loads(cfg.state_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(cfg: Config, state: dict) -> None:
+    cfg.log_dir.mkdir(parents=True, exist_ok=True)
+    tmp = cfg.state_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, cfg.state_file)
+
+
+def ntfy_push(title: str, message: str, priority: int, tags: List[str], runner=run) -> Tuple[bool, str]:
+    """One push to topic homelab. The token goes from agent-op to curl through a 0600 file."""
+    tok = runner([AGENT_OP, "read", NTFY_TOKEN_REF], 30)
+    token = tok.out.strip() if tok.rc == 0 else ""
+    if not token:
+        return False, "could not read the ntfy token with agent-op"
+    body = json.dumps({"topic": NTFY_TOPIC, "priority": priority, "tags": tags,
+                       "title": title, "message": message})
+    fd, hdr = tempfile.mkstemp(prefix="claude-health-hdr.")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(f"Authorization: Bearer {token}\n")
+        del token
+        errors = []
+        for url in NTFY_URLS:
+            r = runner([CURL, "-fsS", "-o", "/dev/null", "--max-time", "15", "-H", f"@{hdr}",
+                        "-H", "Content-Type: application/json", "--data-binary", "@-", url], 25, stdin=body)
+            if r.rc == 0:
+                return True, f"sent via {url}"
+            errors.append(f"{url}: {'timed out' if r.timed_out else _last_line(r.err) or r.rc}")
+        return False, "; ".join(errors)
+    finally:
+        try:
+            os.unlink(hdr)
+        except OSError:
+            pass
+
+
+Pusher = Callable[[str, str, int, List[str]], Tuple[bool, str]]
+
+
+def plan_pushes(results: List[Result], state: dict, now: float, heal_note: Optional[str],
+                healed: bool = False):
+    """Pure: which pushes to send and the new state. Returns (pushes, new_state).
+
+    pushes: list of (kind, title, message, priority, tags, names) to send.
+    heal_note rides along with a failure push; on its own it is pushed only when
+    a restart actually happened (healed), so "did not restart" can't repeat every run.
+    The caller sends them and calls apply_sent() for the ones that went out."""
+    checks = dict(state.get("checks") or {})
+    failing = [r for r in results if not r.ok]
+    passing = {r.name for r in results if r.ok}
+    pushes = []
+
+    due = []
+    for r in failing:
+        prev = checks.get(r.name) or {}
+        entry = {"since": prev.get("since") or now, "last_push": prev.get("last_push"), "detail": r.detail}
+        checks[r.name] = entry
+        if not entry["last_push"] or now - entry["last_push"] >= REPEAT_S:
+            due.append(r)
+    if due or (heal_note and healed):
+        lines = [f"- {r.detail}" for r in due]
+        still = [r for r in failing if r not in due]
+        if still:
+            lines.append("Still failing (already reported): " + ", ".join(r.name for r in still))
+        if heal_note:
+            lines.append(heal_note)
+        names = [r.name for r in due]
+        title = ("Mac mini: Claude health check failed" if due
+                 else "Mac mini: Claude daemon restarted")
+        pushes.append(("fail" if due else "heal", title, "\n".join(lines), 4 if due else 3,
+                       ["warning", "mac-mini"], names))
+
+    recovered = [n for n in list(checks) if n in passing]
+    if recovered:
+        lines = []
+        for n in recovered:
+            since = checks[n].get("since")
+            when = datetime.fromtimestamp(since).strftime("%b %d %H:%M") if since else "?"
+            lines.append(f"- {n} passes again (failing since {when})")
+        pushes.append(("recovered", "Mac mini: Claude health check recovered", "\n".join(lines), 2,
+                       ["white_check_mark", "mac-mini"], recovered))
+    return pushes, {**state, "checks": checks}
+
+
+def apply_sent(state: dict, kind: str, names: List[str], now: float) -> dict:
+    checks = dict(state.get("checks") or {})
+    if kind == "fail":
+        for n in names:
+            if n in checks:
+                checks[n] = {**checks[n], "last_push": now}
+    elif kind == "recovered":
+        for n in names:
+            checks.pop(n, None)
+    return {**state, "checks": checks}
+
+
+# ── one pass ──────────────────────────────────────────────────────────────
+
+
+def run_checks(cfg: Config, runner=run) -> Tuple[List[Result], Optional[list]]:
+    results = [check_claude_version(cfg, runner), check_claude_auth(cfg, runner)]
+    agents_result, agents = check_claude_agents(cfg, runner)
+    results.append(agents_result)
+    results.append(check_daemon(cfg, runner))
+    results.append(check_lan_node(cfg, runner))
+    results.append(check_lan_self(cfg))
+    results.append(check_github(cfg, runner))
+    results.append(check_disk(cfg))
+    return results, agents
+
+
+def one_pass(cfg: Config, runner=run, pusher: Optional[Pusher] = None, now: Optional[float] = None,
+             checks: Optional[Callable[[Config], Tuple[List[Result], Optional[list]]]] = None,
+             healer: Callable[[Config], str] = heal_daemon, sleep=time.sleep, out=sys.stdout) -> int:
+    now = now if now is not None else time.time()
+    pusher = pusher or (lambda t, m, p, tg: ntfy_push(t, m, p, tg, runner))
+    checks = checks or (lambda c: run_checks(c, runner))
+    results, agents = checks(cfg)
+    state = load_state(cfg)
+
+    heal_note = None
+    healed = False
+    daemon = next((r for r in results if r.name == "daemon"), None)
+    if daemon and daemon_heal_wanted(daemon):
+        working = [j.get("name") or j.get("id") for j in (agents or [])
+                   if isinstance(j, dict) and j.get("state") == "working"]
+        if agents is None:
+            heal_note = "Did not restart the daemon: `claude agents --json` failed, so it is unknown whether sessions are working."
+        elif working:
+            heal_note = (f"Did not restart the daemon: {len(working)} session(s) are working "
+                         f"({', '.join(map(str, working[:5]))}). Restart it by hand when they finish.")
+        elif now - float(state.get("last_heal") or 0) < HEAL_EVERY_S:
+            heal_note = "Did not restart the daemon again: it was already restarted within the last hour."
+        elif cfg.dry_run:
+            heal_note = "Would restart the daemon (dry run)."
+        else:
+            steps = healer(cfg)
+            state["last_heal"] = now
+            healed = True
+            sleep(5)
+            again = check_daemon(cfg, runner)
+            results = [again if r.name == "daemon" else r for r in results]
+            heal_note = (f"No session was working, so I restarted the daemon under launchd ({steps}). "
+                         + ("It is healthy now." if again.ok else f"Still wrong: {again.detail}"))
+            log_line(cfg, f"HEAL {steps} -> {'ok' if again.ok else 'still failing'}")
+
+    for r in results:
+        print(f"{'ok  ' if r.ok else 'FAIL'} {r.name:15} {r.detail}", file=out)
+    failed = [r for r in results if not r.ok]
+    log_line(cfg, "PASS all checks" if not failed else
+             "FAIL " + "; ".join(f"{r.name}: {r.detail}" for r in failed))
+
+    if heal_note:
+        print(heal_note, file=out)
+    pushes, state = plan_pushes(results, state, now, heal_note, healed)
+    for kind, title, message, priority, tags, names in pushes:
+        if cfg.dry_run:
+            print(f"would push [{priority}] {title}: {message}", file=out)
+            continue
+        ok, how = pusher(title, message, priority, tags)
+        log_line(cfg, f"PUSH {kind} {'sent' if ok else 'FAILED'} ({how}): {title}")
+        print(f"push {kind}: {'sent' if ok else 'FAILED'} ({how})", file=out)
+        if ok:
+            state = apply_sent(state, kind, names, now)
+    if not cfg.dry_run:
+        save_state(cfg, state)
+    return 1 if failed else 0
+
+
+def send_test_push(cfg: Config, pusher: Optional[Pusher] = None, out=sys.stdout) -> int:
+    pusher = pusher or (lambda t, m, p, tg: ntfy_push(t, m, p, tg))
+    ok, how = pusher(TEST_TITLE, "Test push from claude-health --test-push on the Mac mini. Nothing is wrong.",
+                     2, ["test_tube", "mac-mini"])
+    log_line(cfg, f"PUSH test {'sent' if ok else 'FAILED'} ({how})")
+    print(f"test push {'sent' if ok else 'FAILED'} ({how})", file=out)
+    return 0 if ok else 1
+
+
+# ── install / uninstall ───────────────────────────────────────────────────
+
+
+def install(cfg: Config, script: Path, template: Path, out=sys.stdout) -> int:
+    cfg.log_dir.mkdir(parents=True, exist_ok=True)
+    text = (template.read_text(encoding="utf-8")
+            .replace("@HOME@", str(HOME)).replace("@SCRIPT@", str(script)))
+    plist = HOME / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_text(text, encoding="utf-8")
+    print(f"wrote {plist} (runs {script})", file=out)
+    domain = f"gui/{cfg.uid}"
+    subprocess.run([LAUNCHCTL, "bootout", f"{domain}/{LABEL}"], capture_output=True, check=False)
+    boot = subprocess.run([LAUNCHCTL, "bootstrap", domain, str(plist)], capture_output=True, text=True, check=False)
+    if boot.returncode != 0:
+        print(f"launchctl bootstrap failed: {(boot.stderr or boot.stdout).strip()}", file=sys.stderr)
+        return 1
+    listed = subprocess.run([LAUNCHCTL, "list", LABEL], capture_output=True, text=True, check=False)
+    print(f"LaunchAgent {LABEL} {'loaded' if listed.returncode == 0 else 'NOT loaded'} in {domain}", file=out)
+    return 0 if listed.returncode == 0 else 1
+
+
+def uninstall(cfg: Config, out=sys.stdout) -> int:
+    plist = HOME / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    subprocess.run([LAUNCHCTL, "bootout", f"gui/{cfg.uid}/{LABEL}"], capture_output=True, check=False)
+    if plist.exists():
+        plist.unlink()
+        print(f"removed {plist}", file=out)
+    print(f"LaunchAgent {LABEL} unloaded (logs and state left in {cfg.log_dir})", file=out)
+    return 0
+
+
+# ── cli ───────────────────────────────────────────────────────────────────
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="claude-health", description=__doc__.split("\n\n")[0])
+    ap.add_argument("command", nargs="?", choices=["run", "install", "uninstall"], default="run")
+    ap.add_argument("--dry-run", action="store_true", help="run the checks and print; no push, no heal, no state")
+    ap.add_argument("--test-push", action="store_true",
+                    help=f"send one low-priority push titled {TEST_TITLE!r} and exit")
+    args = ap.parse_args(argv)
+    cfg = Config(dry_run=args.dry_run)
+    if args.command == "install":
+        script = Path(__file__).resolve()
+        template = script.parent.parent / "launchd" / f"{LABEL}.plist.in"
+        if not template.exists():
+            print(f"plist template not found: {template}", file=sys.stderr)
+            return 1
+        return install(cfg, script, template)
+    if args.command == "uninstall":
+        return uninstall(cfg)
+    if args.test_push:
+        return send_test_push(cfg)
+    return one_pass(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: `claude-health install` fills in @HOME@ and @SCRIPT@ and installs it as
+     ~/Library/LaunchAgents/com.markcheli.claude-health.plist, then bootstraps it into gui/$UID.
+     Every 15 minutes it checks the Claude CLI, the Claude daemon, home-network reach, GitHub
+     sign-in and free disk, and pushes to ntfy when something fails. See bin/claude-health. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.markcheli.claude-health</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>@SCRIPT@</string>
+  </array>
+  <!-- In Mark's login session, so `claude` and `gh` see his sign-ins and the daemon's launchd job. -->
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>900</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>@HOME@/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key><string>@HOME@</string>
+    <key>LANG</key><string>en_US.UTF-8</string>
+  </dict>
+  <key>WorkingDirectory</key><string>@HOME@</string>
+  <key>StandardOutPath</key><string>@HOME@/Library/Logs/claude-health/launchd.log</string>
+  <key>StandardErrorPath</key><string>@HOME@/Library/Logs/claude-health/launchd.log</string>
+  <key>ProcessType</key><string>Background</string>
+  <key>ExitTimeOut</key><integer>300</integer>
+</dict>
+</plist>
