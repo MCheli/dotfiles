@@ -95,6 +95,28 @@ launchctl list | grep claude-health        # is it loaded?
 
 The installed LaunchAgent runs `/usr/bin/python3 -I /Users/mcheli-mini/repos/dotfiles/bin/claude-health` from the main checkout, so `git pull` there updates it. Logs and state live in `~/Library/Logs/claude-health/` (`claude-health.log` one line per pass and per push, `launchd.log` the full output, `state.json` what is failing and when it was last pushed, plus current warnings, `last-run.json` every check's result from the latest pass, which the session-dispatch status page shows).
 
+### Command policy hook
+
+Mac mini sessions run in permission mode `dontAsk`, which denies every command that would otherwise prompt. Allow rules in settings only match command prefixes, so `ssh -o BatchMode=yes 83rr-poweredge …`, a compound `cd repo && pnpm install`, or `rm -rf node_modules` were denied even when they were routine. `claude/hooks/command-policy.py` is a Claude Code `PreToolUse` hook that approves reviewed command shapes instead (Python 3 standard library, runs on `/usr/bin/python3`).
+
+For a `Bash` call it splits the command on `&&`, `||`, `;`, `|` and newlines (quote-aware, so a quoted `;` is just text) and prints `permissionDecision: "allow"`, naming the matched rules, only if **every** segment matches a rule in `claude/command-policy.json`. In every other case it prints nothing and exits 0, and Claude Code handles the call as it would without the hook (in `dontAsk`: denied). It gives no decision for anything it can't read for sure: `$(…)`, backticks, `$VAR`, process substitution, subshells and groups, brace expansion, heredocs and here-strings, input redirection, background `&`, `sudo`, `eval`, `env`/`xargs`/`exec`, any shell as a command (so `| sh` and `| bash`), `security`, `op` and `agent-op`. Output redirection is allowed only into `/tmp`, `~/repos/<repo>/…` or `~/.session-bus-remote/…` (and `/dev/null`), never into a `.git` or `.claude` folder, and never into the folder that holds the policy or the hook, so it can't widen itself. Paths are normalised and symlinks resolved before they are checked. Any error means no decision.
+
+**It never denies or asks.** Denying stays with Claude Code: its deny and ask rules are evaluated whatever a hook returns, and an `"allow"` can't approve critical-path `rm` (such as `rm -rf ~`) or writes to protected paths like `~/.claude`. If the hook fails or is removed, the Mac falls back to the previous behaviour. It can only approve what a rule in the policy describes.
+
+Rules are seeded from the denials in the Dec 11, 2026 analysis: non-destructive git (no force push, `+ref`/`:ref`, `reset --hard`, `branch -D`, `stash drop`, `-c`, `--upload-pack`); gh reads, `gh api` GETs, `gh pr create`, `gh repo edit` with only `--description`/`--add-topic`, and `gh-safe-merge` (never `gh pr merge` or `gh auth`); `ssh` to `83rr-poweredge`/`poweredge`/192.168.1.179 with only `BatchMode`, `ConnectTimeout`, `StrictHostKeyChecking` and keep-alive `-o` options; `ping -c`, `nc -z` and GET-only `curl` to 192.168.1.0/24 and `*.markcheli.com`; `sysctl -n`, `softwareupdate --list`, `launchctl list`/`print`, `defaults read`; `corepack`, `pnpm`, `uv`, `uvx` and `python3 -m` when the working directory is inside `~/repos/<repo>`; `rm` below `/tmp` or below a repo's subfolders (never a repo root); `echo`, `printf`, `date`, `mkdir -p`, `touch`, `cd` as the first step; and simple stdin filters (`head`, `tail`, `wc`, `sort`, `uniq`, `grep`, `jq`) after a pipe.
+
+**Add a rule** with a PR that edits `claude/command-policy.json` and adds cases to `claude/hooks/test_command_policy.py`. Each rule has a `name`, a `regex` that must match the whole segment, a `_why`, and optionally a `forbid` regex, a `check` (`write_paths`, `delete_paths`, `cwd_in_repo`, `cd`, `curl_get`) and `globs: true`. Segments are matched with every word re-quoted (bare if it only has `[A-Za-z0-9_@%+=:,./~-]`, else in single quotes); `{ARG}` is one such word, `{ARGS}` any number. The hook reads the policy file on every call, so a merged PR takes effect after `git pull` in `~/repos/dotfiles`.
+
+```bash
+python3 -m unittest discover -s claude/hooks -p 'test_*.py' -v     # tests (CI runs them too)
+echo '{"tool_name":"Bash","cwd":"'$PWD'","tool_input":{"command":"git status"}}' \
+  | python3 claude/hooks/command-policy.py                          # try one command
+claude/install-policy-hook.sh --dry-run                             # show the merged settings
+claude/install-policy-hook.sh                                       # once, by Mark, in Terminal
+```
+
+`claude/install-policy-hook.sh` adds the entry from `claude/policy-settings.json` (`/usr/bin/python3 -I /Users/mcheli-mini/repos/dotfiles/claude/hooks/command-policy.py`, matcher `Bash`, 10 s timeout) to `hooks.PreToolUse` in `~/.claude/settings.json`. It backs the file up first, changes no other key and does nothing if the entry is already there. Run it yourself: Claude sessions can't write `~/.claude` in `dontAsk`. A different policy file can be given with `--policy PATH` or `CLAUDE_COMMAND_POLICY`. An `ask` rule in the Mac's settings (such as `Bash(gh repo edit:*)`) still wins over the hook and is denied in `dontAsk`; remove it there if the hook should handle that command.
+
 ## Layout
 
 ```
@@ -108,6 +130,7 @@ dotfiles/
 ├── terminal/        # Dracula profile for Terminal.app
 ├── templates/       # gitconfig and ssh_config templates
 ├── bin/             # Tools installed to ~/.local/bin (bus-session-reaper, claude-health)
+├── claude/          # Mac mini command policy hook, its policy and installer
 ├── launchd/         # LaunchAgent templates for the Mac mini
 └── tests/           # Unit tests (python3 -m unittest tests/...); CI runs them on every PR
 ```

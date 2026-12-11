@@ -28,3 +28,4 @@ jobs:
           persist-credentials: false
       - run: /usr/bin/python3 --version
       - run: /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - run: /usr/bin/python3 -m unittest discover -s claude/hooks -p 'test_*.py' -v

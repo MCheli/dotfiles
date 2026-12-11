@@ -1,0 +1,68 @@
+{
+  "_about": "Reviewed Bash command shapes that claude/hooks/command-policy.py approves on the Mac mini. A command is approved only if EVERY segment (split on &&, ||, ;, | and newlines) fully matches one rule below. Each regex is matched against the segment with every word re-quoted (bare if it only has [A-Za-z0-9_@%+=:,./~-], else 'single-quoted'). {NAME} expands to a macro. 'forbid' is searched in the same text and vetoes the rule. 'check' runs a code check (write_paths, delete_paths, cwd_in_repo, cd, curl_get). 'globs': true lets the segment contain unquoted * ? [. Change this file by PR.",
+  "version": 1,
+  "macros": {
+    "ARG": "(?:[\\w@%+=:,./~-]+|'[^']*')",
+    "ARGS": "(?: {ARG})*",
+    "NAME": "[\\w@%+=:,./~-]+",
+    "GITC": "(?: -C {ARG})?",
+    "LAN_IP": "192\\.168\\.1\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)",
+    "MC_HOST": "(?:[a-z0-9-]+\\.)*markcheli\\.com",
+    "R630": "(?:[a-z_][a-z0-9_-]*@)?(?:83rr-poweredge|poweredge|192\\.168\\.1\\.179)",
+    "NET_HOST": "(?:{LAN_IP}|{MC_HOST}|83rr-poweredge|poweredge)",
+    "GIT_FORBID": "(?:^| )'?(?:--upload-pack\\S*|--receive-pack\\S*|--exec\\S*|--output\\S*|--ext-diff|--config-env\\S*|-O\\S*|--open-files-in-pager\\S*)'?(?= |$)"
+  },
+  "write_roots": [
+    {"path": "/tmp", "min_depth": 1, "_why": "scratch files"},
+    {"path": "~/repos", "min_depth": 1, "_why": "work inside repos"},
+    {"path": "~/.session-bus-remote", "min_depth": 1, "_why": "session-bus task folders and logs"}
+  ],
+  "delete_roots": [
+    {"path": "/tmp", "min_depth": 1, "_why": "anything below /tmp, not /tmp itself"},
+    {"path": "~/repos", "min_depth": 2, "_why": "subfolders of a repo, never a repo root"}
+  ],
+  "never_paths": ["~/.claude", "~/.ssh", "~/Library", "~/.config", "~/.gnupg", "~/.local/bin"],
+  "never_components": [".git", ".claude"],
+  "extra_write_files": ["/dev/null"],
+  "rules": [
+    {"name": "echo", "regex": "echo{ARGS}", "_why": "prints only; any redirect target is checked separately"},
+    {"name": "printf", "regex": "printf{ARGS}", "_why": "prints only"},
+    {"name": "date", "regex": "date{ARGS}", "forbid": "(?:^| )'?(?:-s\\S*|--set\\S*|\\d{4,}\\S*)'?(?= |$)", "_why": "reads the clock; setting it is excluded"},
+    {"name": "pwd-true-sleep", "regex": "pwd|true|sleep \\d+(?:\\.\\d+)?", "_why": "no effect"},
+    {"name": "mkdir-p", "regex": "mkdir -p(?: -v)?(?: {ARG})+", "check": "write_paths", "_why": "create folders under /tmp, ~/repos/*, ~/.session-bus-remote"},
+    {"name": "touch", "regex": "touch(?: -[acm]+)?(?: {ARG})+", "check": "write_paths", "_why": "create files under the write roots"},
+    {"name": "rm-scratch", "regex": "rm(?: -[rRfvd]+)*(?: --)?(?: {ARG})+", "check": "delete_paths", "globs": true, "_why": "remove under /tmp or ~/repos/<repo>/<sub>; never a repo root, .git, ~, ~/.claude, ~/.ssh (logged denial)"},
+    {"name": "cd", "regex": "cd {ARG}", "check": "cd", "_why": "first step only, into /tmp, ~/repos/* or ~/.session-bus-remote"},
+    {"name": "stdin-filter", "regex": "(?:head|tail)(?: -n ?\\d+| -\\d+| -c ?\\d+)?|wc(?: -[lcwm]+)?|sort(?: -[nrufbV]+| -k {ARG}| -t {ARG})*|uniq(?: -[cdui]+)?|grep(?: -[A-Za-z]+| -e {ARG}| -[ABCm] ?\\d+)* {ARG}|jq(?: -[rcSsejn]+)* {ARG}", "forbid": "\\$ENV|\\benv\\b", "_why": "filters on a pipe, with no file arguments; jq may not print the environment"},
+
+    {"name": "git-read", "regex": "git{GITC} (?:status|log|diff|show|rev-parse|ls-files|ls-remote|blame|describe|shortlog|merge-base|grep|rev-list|cat-file|for-each-ref|name-rev|fetch|check-ignore|count-objects){ARGS}", "forbid": "{GIT_FORBID}", "_why": "non-destructive git reads (fetch only updates remote refs)"},
+    {"name": "git-read-sub", "regex": "git{GITC} (?:remote(?: -v| show {ARG}| get-url {ARG})?|worktree list(?: --porcelain)?|stash (?:list|show){ARGS}|reflog(?: show)?(?: -n ?\\d+| --oneline| -\\d+| {NAME})*|tag(?: -l| --list)?(?: {ARG})?|branch(?: -[avr]+| --list| --show-current| --merged| --no-merged| --contains| -vv)*|config (?:--get|--get-all|--get-regexp) {ARG}|config (?:--list|-l))", "forbid": "{GIT_FORBID}|(?:^| )(?:expire|delete)(?= |$)", "_why": "listing remotes, worktrees, stashes, tags, branches, config"},
+    {"name": "git-add-commit", "regex": "git{GITC} (?:add|commit){ARGS}", "forbid": "{GIT_FORBID}", "_why": "stage and commit (commits are signed by config)"},
+    {"name": "git-switch", "regex": "git{GITC} (?:switch(?: -c| --create)? {ARG}(?: {ARG})?|checkout -b {ARG}(?: {ARG})?)", "forbid": "{GIT_FORBID}|(?:^| )'?(?:-f|--force|--discard-changes|-C)'?(?= |$)", "_why": "change or create branches without discarding work"},
+    {"name": "git-pull-merge", "regex": "git{GITC} (?:pull(?: --ff-only| --rebase| --no-rebase| --prune| -q)*(?: {NAME}){0,2}|merge --ff-only {ARG})", "forbid": "{GIT_FORBID}", "_why": "bring branches up to date"},
+    {"name": "git-stash-save", "regex": "git{GITC} stash(?: push| pop| apply)?(?: -u| --include-untracked| -m {ARG}| -q)*", "forbid": "{GIT_FORBID}", "_why": "stash without dropping"},
+    {"name": "git-push", "regex": "git{GITC} push(?: -u| --set-upstream| --tags| --follow-tags| --dry-run| -n| --porcelain| -q| -v)*(?: (?![-+:'])[\\w@%=,./~-]+(?::(?![-+])[\\w@%=,./~-]+)?){0,3}", "forbid": "{GIT_FORBID}", "_why": "non-force push; no --force, +refspec, :delete, --mirror, --delete (rulesets also protect main)"},
+
+    {"name": "gh-read", "regex": "gh (?:pr (?:view|list|checks|diff|status)|issue (?:view|list|status)|run (?:view|list|watch)|workflow (?:list|view)|repo view|release (?:view|list)|search (?:repos|issues|prs|code|commits)|label list|ruleset (?:list|view|check)|status){ARGS}", "_why": "GitHub reads"},
+    {"name": "gh-api-get", "regex": "gh api(?: {ARG})+", "forbid": "(?:^| )'?(?:-X\\S*|--method\\S*|-f\\S*|-F\\S*|--field\\S*|--raw-field\\S*|--input\\S*|-H\\S*|--header\\S*)'?(?= |$)|graphql", "_why": "REST GETs only: no method, fields, input or headers"},
+    {"name": "gh-pr-create", "regex": "gh pr create{ARGS}", "_why": "open PRs (merging goes through gh-safe-merge)"},
+    {"name": "gh-repo-edit-meta", "regex": "gh repo edit(?: (?!-)[\\w./-]+)?(?: (?:--description|-d|--add-topic) {ARG})+", "_why": "repo description and topics only (logged denial)"},
+    {"name": "gh-safe-merge", "regex": "(?:/Users/mcheli-mini/\\.local/bin/|~/\\.local/bin/)?gh-safe-merge{ARGS}", "_why": "Mark's reviewed merge wrapper, already allowed in settings; listed so it also works inside compound commands"},
+
+    {"name": "ssh-r630", "regex": "ssh(?: -o ?(?:BatchMode|ConnectTimeout|StrictHostKeyChecking|ServerAliveInterval|ServerAliveCountMax)=[\\w-]+| -[Tqn]+)* {R630}{ARGS}", "_why": "ssh to the R630 by its aliases with only these -o options (logged denial: -o made prefix rules miss)"},
+    {"name": "ping-lan", "regex": "ping(?: -c \\d+| -[nq]+| -W \\d+| -t \\d+| -i [\\d.]+)+ {NET_HOST}", "forbid": "^(?!.* -c \\d)", "_why": "LAN probe; -c required (logged denial)"},
+    {"name": "nc-z-lan", "regex": "nc(?: -[zvnu46]+| -w ?\\d+| -G ?\\d+)+ {NET_HOST} \\d+(?:-\\d+)?(?: \\d+)*", "forbid": "^(?!.* -[a-y46]*z)", "_why": "port check with -z only (logged denial)"},
+    {"name": "curl-get-lan", "regex": "curl(?: {ARG})+", "check": "curl_get", "_why": "GET to 192.168.1.0/24 or *.markcheli.com; no -d/-X/-T/-F, output only to /tmp (logged denial)"},
+
+    {"name": "sysctl-read", "regex": "sysctl -n(?: [\\w.]+)+", "_why": "read kernel values (logged denial)"},
+    {"name": "softwareupdate-list", "regex": "softwareupdate (?:--list|-l)(?: --all| -a| --no-scan)*", "_why": "list updates only (logged denial)"},
+    {"name": "launchctl-read", "regex": "launchctl (?:list(?: [\\w.@-]+)?|print [\\w./@-]+)", "_why": "read launchd state; load/bootstrap/kickstart excluded"},
+    {"name": "defaults-read", "regex": "defaults(?: -currentHost)? read(?: {ARG}){0,2}", "_why": "read preferences; write excluded"},
+
+    {"name": "corepack", "regex": "corepack (?:enable(?: [\\w-]+)*|prepare(?: [\\w@.^~-]+)*(?: --activate)?)", "check": "cwd_in_repo", "_why": "set up the repo's package manager (logged denial)"},
+    {"name": "pnpm-repo", "regex": "pnpm(?: --filter {ARG}| -F {ARG}| -r| --recursive)* (?:install|i|add|remove|rm|update|up|run|test|build|lint|typecheck|format|list|ls|outdated|why|audit|dedupe|--version|-v){ARGS}", "check": "cwd_in_repo", "forbid": "(?:^| )'?(?:-g|--global|--dir\\S*|-C|--prefix\\S*|-w|--workspace-root)'?(?= |$)", "_why": "pnpm inside a repo; exec/dlx and global installs excluded"},
+    {"name": "uv-repo", "regex": "uv (?:sync|lock|add|remove|venv|tree|pip (?:install|list|show|freeze)|python (?:list|find)|--version){ARGS}|uv run(?: --[\\w-]+(?: {NAME})?)* (?:pytest|ruff|mypy|black|pyright|python3?(?: -m [\\w.]+| [\\w./-]+\\.py)){ARGS}", "check": "cwd_in_repo", "forbid": "(?:^| )'?(?:--directory\\S*|--project\\S*|-c)'?(?= |$)", "_why": "uv inside a repo; uv run limited to python tools"},
+    {"name": "uvx-repo", "regex": "uvx(?: --from {ARG})? [\\w.@=<>-]+{ARGS}", "check": "cwd_in_repo", "_why": "run a Python tool inside a repo"},
+    {"name": "python3-m-repo", "regex": "python3 -m [\\w.]+{ARGS}", "check": "cwd_in_repo", "_why": "python3 -m (unittest, pytest, venv, pip, json.tool) inside a repo"}
+  ]
+}
