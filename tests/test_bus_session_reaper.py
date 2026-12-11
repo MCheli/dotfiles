@@ -9,6 +9,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +21,7 @@ def load_module():
     loader = importlib.machinery.SourceFileLoader("bus_session_reaper", str(SCRIPT))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = mod  # dataclasses with string annotations look the module up here
     loader.exec_module(mod)
     return mod
 

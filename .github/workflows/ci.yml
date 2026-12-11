@@ -1,0 +1,30 @@
+# Runs the unit tests under tests/ (stdlib unittest, no dependencies).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    name: Unit tests
+    # bin/ runs on the Mac's /usr/bin/python3 (3.9), which no Linux runner
+    # offers any more; a macOS runner has that exact interpreter. The repo is
+    # public, so its minutes are free.
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: /usr/bin/python3 --version
+      - run: /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py' -v
