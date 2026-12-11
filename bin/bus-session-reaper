@@ -32,6 +32,13 @@ Each pass also frees disk (skip with --no-prune):
     whose commit is already in origin's default branch or whose branch is the
     head of a merged PR (`gh pr list --state merged`). git itself refuses one with changes or
     untracked files, so only clean, already-published work goes.
+  * permission-check worktrees (session-bus+perm-check-*, made by the
+    session-dispatch status page every few hours): once untouched for a day,
+    each one goes, with its local branch, when the Claude session that locked
+    it is no longer running, its commit is already in origin's default branch,
+    and the only change in it is the check's own perm-check.txt. It is
+    unlocked and removed with --force (needed for that file); anything else
+    in it keeps it.
 
 Usage:
   bus-session-reaper [--dry-run] [--verbose] [--min-age MINUTES] [--no-prune]
@@ -46,6 +53,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -481,6 +489,111 @@ def prune_worktrees(cfg: Config, now: Optional[float] = None, out=sys.stdout,
     return freed
 
 
+PERM_CHECK_PREFIX = "session-bus+perm-check-"
+PERM_CHECK_FILES = {"?? perm-check.txt"}
+# What Claude Code writes when it locks a session's worktree.
+CLAUDE_LOCK = re.compile(r"^claude session .*\(pid (\d+)\b")
+
+
+def _claude_pid_alive(pid: int) -> bool:
+    """True if pid runs and is a claude process. A pid reused by something else counts as gone."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return True  # can't tell: keep the worktree
+    try:
+        proc = subprocess.run(["ps", "-o", "comm=,args=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=GIT_TIMEOUT_S, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    if proc.returncode == 1:  # exited between the two checks
+        return False
+    if proc.returncode != 0:
+        return True
+    return "claude" in proc.stdout
+
+
+def prune_perm_check_worktrees(cfg: Config, now: Optional[float] = None, out=sys.stdout,
+                               pid_alive: Callable[[int], bool] = _claude_pid_alive) -> int:
+    """Remove the permission check's leftover worktrees and branches. Returns KB freed (or freeable)."""
+    now = now if now is not None else datetime.now(timezone.utc).timestamp()
+    freed = 0
+    if not cfg.repos_dir.is_dir():
+        return 0
+    for repo in sorted(cfg.repos_dir.iterdir()):
+        if not (repo / ".git").is_dir():
+            continue
+        trees = [t for t in _linked_worktrees(repo)
+                 if Path(t["worktree"]).name.startswith(PERM_CHECK_PREFIX)
+                 and "prunable" not in t and "bare" not in t]
+        if not trees:
+            continue
+        default = _git(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD").stdout.strip()
+        removed = False
+        for t in trees:
+            path = Path(t["worktree"])
+
+            def keep(reason: str) -> None:
+                if cfg.verbose or cfg.dry_run:
+                    print(f"kept perm-check worktree {path}: {reason}", file=out)
+
+            locked = t.get("locked")
+            if locked:
+                m = CLAUDE_LOCK.match(locked if isinstance(locked, str) else "")
+                if not m:
+                    keep("locked, not by a Claude session")
+                    continue
+                if pid_alive(int(m.group(1))):
+                    keep("its session is still running")
+                    continue
+            gitdir = _git(path, "rev-parse", "--absolute-git-dir")
+            if gitdir.returncode != 0:
+                keep("not a readable worktree")
+                continue
+            gd = Path(gitdir.stdout.strip())
+            newest = max((_mtime(p) or 0) for p in (gd / "index", gd / "HEAD", gd / "logs" / "HEAD"))
+            if now - newest < cfg.worktree_age_s:
+                keep("used within the last day")
+                continue
+            head = t.get("HEAD")
+            if not head or _git(repo, "merge-base", "--is-ancestor", head,
+                                default or "origin/main").returncode != 0:
+                keep("has commits that aren't on origin")
+                continue
+            st = _git(path, "status", "--porcelain", "--untracked-files=all")
+            changes = set(st.stdout.splitlines())
+            if st.returncode != 0 or not changes <= PERM_CHECK_FILES:
+                keep("has changes besides perm-check.txt")
+                continue
+            branch = str(t.get("branch", "")).replace("refs/heads/", "")
+            kb = _dir_kb(path)
+            if cfg.dry_run:
+                print(f"WOULD REMOVE perm-check worktree {path} ({kb // 1024} MB)", file=out)
+                freed += kb
+                continue
+            if locked:
+                _git(repo, "worktree", "unlock", str(path))
+            proc = _git(repo, "worktree", "remove", "--force", str(path))
+            if proc.returncode != 0:
+                log_line(cfg, f"ERROR prune perm-check worktree {path}: {proc.stderr.strip()[:200]}")
+                continue
+            removed = True
+            freed += kb
+            log_line(cfg, f"PRUNE perm-check worktree {path} ({kb // 1024} MB)")
+            # Delete the branch only while it still points at the commit checked above.
+            if branch.startswith("worktree-" + PERM_CHECK_PREFIX):
+                tip = _git(repo, "rev-parse", "-q", "--verify", f"refs/heads/{branch}").stdout.strip()
+                if tip == head:
+                    _git(repo, "branch", "-D", branch)
+        if removed:
+            _git(repo, "worktree", "prune")
+    return freed
+
+
 # ── install / uninstall ───────────────────────────────────────────────────
 
 
@@ -571,7 +684,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return uninstall()
     reap(cfg)
     if not args.no_prune:
-        kb = prune_job_scratch(cfg) + prune_worktrees(cfg)
+        kb = prune_job_scratch(cfg) + prune_perm_check_worktrees(cfg) + prune_worktrees(cfg)
         verb = "could free" if cfg.dry_run else "freed"
         print(f"{verb} {kb / 1048576:.1f} GB (job scratch and merged worktrees)")
     return 0
