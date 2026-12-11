@@ -111,6 +111,11 @@ class Config:
     def log_file(self) -> Path:
         return self.log_dir / "claude-health.log"
 
+    @property
+    def last_run_file(self) -> Path:
+        """Every check's result from the latest run, for the session-dispatch status page."""
+        return self.log_dir / "last-run.json"
+
 
 # ── running commands with a hard timeout ──────────────────────────────────
 
@@ -480,6 +485,20 @@ def apply_sent(state: dict, kind: str, names: List[str], now: float) -> dict:
 # ── one pass ──────────────────────────────────────────────────────────────
 
 
+def save_last_run(cfg: Config, results: List[Result], heal_note: Optional[str], exit_code: int) -> None:
+    """Write every result of this run (state.json only keeps the failing ones). Details are push-safe."""
+    data = {"at": _now_iso(), "exit": exit_code, "heal_note": heal_note,
+            "results": [{"name": r.name, "ok": r.ok, "warn_only": r.name in WARN_ONLY, "detail": r.detail}
+                        for r in results]}
+    try:
+        cfg.log_dir.mkdir(parents=True, exist_ok=True)
+        tmp = cfg.last_run_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp, cfg.last_run_file)
+    except OSError:
+        pass
+
+
 def run_checks(cfg: Config, runner=run) -> Tuple[List[Result], Optional[list]]:
     results = [check_claude_version(cfg, runner), check_claude_auth(cfg, runner)]
     agents_result, agents = check_claude_agents(cfg, runner)
@@ -554,6 +573,7 @@ def one_pass(cfg: Config, runner=run, pusher: Optional[Pusher] = None, now: Opti
             state = apply_sent(state, kind, names, now)
     if not cfg.dry_run:
         save_state(cfg, state)
+        save_last_run(cfg, results, heal_note, 1 if failed else 0)
     return 1 if failed else 0
 
 

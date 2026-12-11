@@ -100,6 +100,23 @@ class Harness(unittest.TestCase):
                            out=io.StringIO())
 
 
+class LastRunTests(Harness):
+    def test_last_run_lists_every_result(self):
+        self.pass_({"github": "gh api user exited 1", "lan-node": "EHOSTUNREACH"})
+        data = json.loads(self.cfg.last_run_file.read_text())
+        self.assertEqual(data["exit"], 1)
+        self.assertEqual(len(data["results"]), 8)
+        by = {r["name"]: r for r in data["results"]}
+        self.assertFalse(by["github"]["ok"])
+        self.assertTrue(by["lan-node"]["warn_only"])
+        self.assertTrue(by["disk"]["ok"])
+
+    def test_dry_run_writes_no_last_run(self):
+        self.cfg.dry_run = True
+        self.pass_()
+        self.assertFalse(self.cfg.last_run_file.exists())
+
+
 class CheckTests(Harness):
     def test_all_healthy(self):
         runner = FakeRunner(healthy_answers(self.cfg))
