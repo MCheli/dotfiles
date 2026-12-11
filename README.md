@@ -68,6 +68,32 @@ Each pass also frees disk (`--no-prune` skips it): it deletes the `tmp/` scratch
 
 To keep a session from being reaped, add its name (one per line) to `~/.config/bus-session-reaper/keep.txt`. Actions are logged to `~/Library/Logs/bus-session-reaper.log`; launchd output goes to `~/Library/Logs/bus-session-reaper.launchd.log`. The plist template lives in `launchd/`.
 
+### claude-health
+
+A 15-minute health check for Claude Code on the Mac mini, added on 2026-12-10 after two silent failures: on Dec 9 a Homebrew upgrade left the Claude daemon running without Local Network permission, and on Dec 10 the Claude CLI hung for 12 hours. Nobody noticed until Mark asked. The LaunchAgent `com.markcheli.claude-health` runs `bin/claude-health` every 15 minutes (and at load). Each check has its own timeout and kills what it started if it hangs:
+
+- `claude --version` and `claude auth status` (logged in) answer within 20 s, `claude agents --json` within 25 s;
+- exactly one `claude daemon run` process, its parent is launchd (pid 1) and it is `com.markcheli.claude-daemon`'s pid (`launchctl list`);
+- a TCP connect to 192.168.1.179:443 from `/opt/homebrew/bin/node` and from the script's own python (the Local Network permission check);
+- `gh api user` returns a login;
+- more than 10% free on `/`.
+
+When something fails it sends one push to Mark's phone (ntfy topic `homelab`, priority 4, the same route as the server's `cron-notify.sh`: the NodePort `http://192.168.1.179:30105/`, then `https://ntfy.markcheli.com/`) that says in plain words what failed. A check that keeps failing is pushed again at most once an hour; when it passes again there is one low-priority "recovered" push. Nothing is sent while all is well. The publish token (ntfy user `alerts`, write-only) is read with `~/.local/bin/agent-op` from the 1Password Agents item "ntfy alerts publish token" only when a push is due, and reaches `/usr/bin/curl` through a mode-600 header file, never the command line. Apple's curl is used because it doesn't need Local Network permission.
+
+Self-heal, for the daemon only: when the daemon isn't launchd's (more than one, a parent other than pid 1, or not the LaunchAgent's pid) and `claude agents --json` shows no session in state `working`, it runs `claude daemon stop --any` and `launchctl kickstart -k gui/501/com.markcheli.claude-daemon`, at most once an hour, re-checks, and says so in the push. If sessions are working, or the agents list can't be read, it only alerts. A missing daemon is alert-only.
+
+```bash
+python3 -I bin/claude-health --dry-run     # run every check and print; no push, no heal, no state
+python3 -I bin/claude-health               # one real pass (what the LaunchAgent runs); exit 1 if anything failed
+python3 -I bin/claude-health --test-push   # one low-priority push titled "Mac mini health check test"
+python3 -I bin/claude-health install       # write ~/Library/LaunchAgents/com.markcheli.claude-health.plist, bootstrap into gui/$UID
+python3 -I bin/claude-health uninstall     # boot it out and remove the plist
+python3 -m unittest tests/test_claude_health.py
+launchctl list | grep claude-health        # is it loaded?
+```
+
+The installed LaunchAgent runs `/usr/bin/python3 -I /Users/mcheli-mini/repos/dotfiles/bin/claude-health` from the main checkout, so `git pull` there updates it. Logs and state live in `~/Library/Logs/claude-health/` (`claude-health.log` one line per pass and per push, `launchd.log` the full output, `state.json` what is failing and when it was last pushed).
+
 ## Layout
 
 ```
@@ -80,7 +106,7 @@ dotfiles/
 ├── config/          # git, vim, vscode, starship, claude, ssh
 ├── terminal/        # Dracula profile for Terminal.app
 ├── templates/       # gitconfig and ssh_config templates
-├── bin/             # Tools installed to ~/.local/bin (bus-session-reaper)
+├── bin/             # Tools installed to ~/.local/bin (bus-session-reaper, claude-health)
 ├── launchd/         # LaunchAgent templates for the Mac mini
 └── tests/           # Unit tests (python3 -m unittest tests/...)
 ```
