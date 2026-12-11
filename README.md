@@ -108,7 +108,7 @@ dotfiles/
 ├── templates/       # gitconfig and ssh_config templates
 ├── bin/             # Tools installed to ~/.local/bin (bus-session-reaper, claude-health)
 ├── launchd/         # LaunchAgent templates for the Mac mini
-└── tests/           # Unit tests (python3 -m unittest tests/...)
+└── tests/           # Unit tests (python3 -m unittest tests/...); CI runs them on every PR
 ```
 
 ## Troubleshooting
