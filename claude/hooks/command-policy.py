@@ -81,6 +81,9 @@ def lex(s):
     this is a small quote-aware lexer; anything it doesn't fully understand
     (expansions, subshells, heredocs, background jobs) raises NoDecision.
     """
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", s):
+        # bash treats CR and other control characters as ordinary word text
+        raise NoDecision("control character in command")
     tokens = []
     buf = []
     st = {"in": False, "glob": False, "tilde": False, "quoted": False}
@@ -140,7 +143,7 @@ def lex(s):
             end_word()
             i += 1
             continue
-        if c in "\n\r":
+        if c == "\n":
             end_word()
             tokens.append(Op("\n"))
             i += 1
@@ -324,8 +327,11 @@ class Policy(object):
                 "name": r["name"],
                 "regex": re.compile(self.expand(r["regex"])),
                 "forbid": re.compile(self.expand(r["forbid"])) if r.get("forbid") else None,
-                "check": r.get("check"),
+                "checks": ([r["check"]] if isinstance(r.get("check"), str)
+                           else list(r.get("check") or [])),
+                "file_opts": list(r.get("file_opts", [])),
                 "globs": bool(r.get("globs", False)),
+                "abbrev": bool(r.get("abbrev_long_opts", False)),
             })
 
     def expand(self, pattern):
@@ -346,14 +352,29 @@ class Policy(object):
         return [path] if real == path else [path, real]
 
     def _never(self, path):
-        comps = set(path.strip("/").split("/"))
-        if comps & self.never_components:
+        # macOS file systems ignore case, so compare casefolded.
+        low = path.casefold()
+        comps = set(low.strip("/").split("/"))
+        if comps & {c.casefold() for c in self.never_components}:
             return True
         for p in self.never_paths:
             for variant in (p, os.path.realpath(p)):
-                if _within(path, variant):
+                if _within(low, variant.casefold()):
                     return True
-        return path in (home(), os.path.realpath(home()), "/")
+        return low in (home().casefold(), os.path.realpath(home()).casefold(), "/")
+
+    def never_below(self, parent):
+        """True if a never-path is parent itself or lies anywhere below it."""
+        low = parent.casefold()
+        for p in self.never_paths:
+            for variant in (p, os.path.realpath(p)):
+                if _within(variant.casefold(), low) or _within(low, variant.casefold()):
+                    return True
+        return False
+
+    def readable(self, path):
+        """Paths a read command may name: the write roots, minus never-paths."""
+        return self.writable(path) or path == "/dev/null"
 
     def _under(self, path, roots):
         for root, min_depth in roots:
@@ -377,14 +398,18 @@ class Policy(object):
         return True
 
 
-def check_glob_path(word, cwd, ok):
+def check_glob_path(word, cwd, ok, policy):
     """A glob is allowed only in the last component, never matching dotfiles."""
+    if ".." in word.value.split("/"):
+        raise NoDecision(".. in a glob")
     path = word_path(word, cwd)
     parent, last = os.path.split(path)
     if any(ch in parent for ch in GLOB_CHARS) or last.startswith((".", "[")):
         raise NoDecision("glob outside the last path component")
     if not ok(os.path.join(parent, "x-glob-child")):
         raise NoDecision("glob under a path that isn't allowed")
+    if policy.never_below(parent):
+        raise NoDecision("glob could match a protected path")
 
 
 # ---------------------------------------------------------------- checks
@@ -420,7 +445,7 @@ def check_delete_paths(seg, cwd, policy):
         raise NoDecision("no path given")
     for w in args:
         if w.glob:
-            check_glob_path(w, cwd, policy.deletable)
+            check_glob_path(w, cwd, policy.deletable, policy)
         elif not policy.deletable(word_path(w, cwd)):
             raise NoDecision("path outside the delete roots: %s" % w.value)
 
@@ -436,7 +461,10 @@ def check_cwd_in_repo(seg, cwd, policy):
 def check_cd(seg, cwd, policy):
     if len(seg.words) != 2:
         raise NoDecision("cd needs exactly one path")
-    target = word_path(seg.words[1], cwd)
+    w = seg.words[1]
+    if not (w.value.startswith("/") or (w.tilde and w.value.startswith("~/"))):
+        raise NoDecision("cd only to an absolute or ~/ path (no -, no CDPATH)")
+    target = word_path(w, cwd)
     if seg.words[1].glob or not policy.writable(target):
         raise NoDecision("cd outside the allowed roots")
 
@@ -468,6 +496,9 @@ def check_curl_get(seg, cwd, policy):
             i += 1
             continue
         if v in CURL_FLAGS_ARG and i + 1 < len(args):
+            val = args[i + 1].value
+            if val.startswith("@") or "%output" in val:
+                raise NoDecision("curl option value reads or writes a file")
             i += 2
             continue
         if v in CURL_OUT_FLAGS and i + 1 < len(args):
@@ -487,7 +518,104 @@ def check_curl_get(seg, cwd, policy):
         raise NoDecision("curl without a URL")
 
 
+GIT_DANGEROUS_LONG = (
+    "upload-pack", "receive-pack", "exec", "exec-path", "output", "ext-diff",
+    "config-env", "open-files-in-pager", "discard-changes", "force",
+    "force-with-lease", "force-if-includes", "mirror", "delete", "textconv",
+)
+
+
+def _looks_bare(d):
+    return all(os.path.exists(os.path.join(d, n)) for n in ("HEAD", "objects", "refs"))
+
+
+def check_git_discovery(gitdir):
+    """Walk up as git does: a real .git must be found, and no folder on the
+    way may look like a bare repository (HEAD + objects + refs), whose config
+    git would obey (e.g. remote.*.uploadpack runs a command)."""
+    d = os.path.realpath(gitdir)
+    if not os.path.isdir(d):
+        raise NoDecision("git folder doesn't exist yet")
+    repos = os.path.realpath(expand_root("~/repos"))
+    while _within(d, repos) and d != repos:
+        if os.path.lexists(os.path.join(d, ".git")):
+            return
+        if _looks_bare(d):
+            raise NoDecision("bare-repository-shaped folder: %s" % d)
+        d = os.path.dirname(d)
+    raise NoDecision("no .git found below ~/repos")
+
+
+def check_git(seg, cwd, policy):
+    """git runs only in ~/repos/<repo>, without dangerous (even abbreviated) options."""
+    words = seg.words
+    gitdir = cwd
+    if len(words) > 2 and words[1].value == "-C":
+        gitdir = word_path(words[2], cwd)
+    check_cwd_in_repo(seg, gitdir, policy)
+    check_git_discovery(gitdir)
+    for w in words[1:]:
+        v = w.value
+        if v.startswith("--") and len(v) > 2:
+            name = v[2:].split("=", 1)[0]
+            if any(d.startswith(name) for d in GIT_DANGEROUS_LONG):
+                raise NoDecision("git option %s" % v)
+        elif re.match(r"^-[A-Za-z]*O", v):
+            raise NoDecision("git -O runs a pager command")
+
+
+def check_file_opts(seg, cwd, policy, opts, abbrev=False):
+    """Options that read a file (e.g. --body-file) must name a readable path.
+    abbrev: the tool accepts unambiguous prefixes of long options (git)."""
+    longs = [o[2:] for o in opts if o.startswith("--")]
+    shorts = "".join(o[1:] for o in opts if not o.startswith("--") and len(o) == 2)
+    words = seg.words
+    for i, w in enumerate(words[1:], 1):
+        v = w.value
+        val = None
+        if v.startswith("--") and len(v) > 2:
+            name, eq, rest = v[2:].partition("=")
+            if name in longs or (abbrev and any(l.startswith(name) for l in longs)):
+                target = Word(rest, w.glob, False) if eq else (words[i + 1] if i + 1 < len(words) else None)
+            else:
+                continue
+        elif v.startswith("-") and len(v) > 1 and shorts:
+            pos = next((k for k, ch in enumerate(v[1:], 1) if ch in shorts), None)
+            if pos is None:
+                continue
+            rest = v[pos + 1:]
+            target = Word(rest, w.glob, False) if rest else (words[i + 1] if i + 1 < len(words) else None)
+        else:
+            continue
+        if target is None:
+            raise NoDecision("file option without a value")
+        if target.value == "-":
+            continue  # stdin
+        if target.glob or not policy.readable(word_path(target, cwd)):
+            raise NoDecision("file option outside the allowed paths: %s" % v)
+
+
+def check_read_paths(seg, cwd, policy):
+    """Every non-option argument (after the pattern for grep) is a readable path."""
+    args = _path_args(seg.words)
+    first = seg.words[0].value
+    grep_e = first == "grep" and any(
+        re.match(r"^-[A-Za-z]*e", w.value) or w.value.startswith("--regexp")
+        for w in seg.words[1:])
+    if first == "sed" or (first == "grep" and not grep_e):
+        args = args[1:]  # the pattern or script; with -e every word is a path
+    if first in ("grep", "sed", "cat", "head", "tail", "wc") and not args:
+        raise NoDecision("%s needs a file here (no cwd-wide or stdin reads)" % first)
+    for w in args:
+        if w.glob:
+            check_glob_path(w, cwd, policy.readable, policy)
+        elif not policy.readable(word_path(w, cwd)):
+            raise NoDecision("read outside the allowed paths: %s" % w.value)
+
+
 CHECKS = {
+    "git": check_git,
+    "read_paths": check_read_paths,
     "write_paths": check_write_paths,
     "delete_paths": check_delete_paths,
     "cwd_in_repo": check_cwd_in_repo,
@@ -521,11 +649,13 @@ def match_segment(seg, cwd, policy):
             continue
         if rule["forbid"] and rule["forbid"].search(text):
             continue
-        if rule["check"]:
-            try:
-                CHECKS[rule["check"]](seg, cwd, policy)
-            except NoDecision:
-                continue
+        try:
+            for name in rule["checks"]:
+                CHECKS[name](seg, cwd, policy)
+            if rule["file_opts"]:
+                check_file_opts(seg, cwd, policy, rule["file_opts"], rule["abbrev"])
+        except NoDecision:
+            continue
         return rule["name"]
     raise NoDecision("no rule matches: %s" % text)
 
@@ -543,6 +673,18 @@ def decide(payload, policy):
     cwd = payload.get("cwd") or ""
     try:
         segs = split_segments(lex(command))
+        if any(sg.words[0].value == "git" for sg in segs):
+            # Don't let one command both shape files and run git on them.
+            repos = expand_root("~/repos")
+            for sg in segs:
+                if sg.words[0].value in ("mkdir", "touch"):
+                    raise NoDecision("git together with mkdir/touch")
+                for _op, target in sg.redirects:
+                    t = word_path(target, cwd)
+                    if _within(t.casefold(), repos.casefold()) or _within(
+                            os.path.realpath(t).casefold(),
+                            os.path.realpath(repos).casefold()):
+                        raise NoDecision("git together with a write into ~/repos")
         names = []
         for idx, seg in enumerate(segs):
             for _op, target in seg.redirects:
