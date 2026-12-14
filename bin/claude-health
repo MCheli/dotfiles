@@ -34,7 +34,7 @@ The token is read with ~/.local/bin/agent-op (1Password Agents, item
 broken for Homebrew binaries.
 
 Self-heal (daemon only): if the daemon is not launchd's (more than one, parent
-not pid 1, or not the LaunchAgent's pid) and `claude agents --json` shows no
+not pid 1, not the LaunchAgent's pid, or the LaunchAgent has no pid) and `claude agents --json` shows no
 session in state "working", it runs `claude daemon stop --any` and
 `launchctl kickstart -k gui/<uid>/com.markcheli.claude-daemon`, at most once an
 hour, and says so in the push. If sessions are working it only alerts.
@@ -256,6 +256,10 @@ def check_daemon(cfg: Config, runner=run) -> Result:
         return Result("daemon", False,
                       f"the Claude daemon (pid {pid}) was not started by launchd (parent pid {ppid})")
     if lpid is None:
+        if runner([LAUNCHCTL, "list", DAEMON_LABEL], 10).rc != 0:
+            # Not loaded: kickstart can't start it, so this one stays alert-only.
+            return Result("daemon", False,
+                          f"the Claude daemon (pid {pid}) runs, but LaunchAgent {DAEMON_LABEL} is not loaded")
         return Result("daemon", False,
                       f"the Claude daemon (pid {pid}) runs, but LaunchAgent {DAEMON_LABEL} has no pid")
     if lpid != pid:
@@ -336,12 +340,13 @@ def heal_daemon(cfg: Config, runner=run) -> str:
 
 
 def daemon_heal_wanted(daemon: Result) -> bool:
-    """Heal only when a daemon runs but isn't launchd's: more than one, wrong parent, wrong pid."""
+    """Heal only when a daemon runs but isn't launchd's: more than one, wrong parent, wrong pid,
+    or the LaunchAgent has no pid at all (its job exited while an orphaned daemon kept running)."""
     if daemon.ok:
         return False
     d = daemon.detail
     return ("Claude daemons are running" in d or "was not started by launchd" in d
-            or ("is not " + DAEMON_LABEL) in d)
+            or ("is not " + DAEMON_LABEL) in d or (DAEMON_LABEL + " has no pid") in d)
 
 
 # ── state and pushes ──────────────────────────────────────────────────────
