@@ -170,6 +170,22 @@ class CheckTests(Harness):
         self.assertFalse(r.ok)
         self.assertTrue(ch.daemon_heal_wanted(r))
 
+    def test_daemon_runs_but_launchd_job_has_no_pid(self):
+        ps = " 9999     1 /Users/mcheli-mini/.local/bin/claude daemon run\n"
+        runner = FakeRunner({**healthy_answers(self.cfg), (ch.PS,): ok(ps),
+                             (ch.LAUNCHCTL, "list"): ok('{\n\t"Label" = "x";\n};\n')})
+        r = ch.check_daemon(self.cfg, runner)
+        self.assertIn("has no pid", r.detail)
+        self.assertTrue(ch.daemon_heal_wanted(r))
+
+    def test_daemon_runs_but_launchd_job_not_loaded_is_alert_only(self):
+        ps = " 9999     1 /Users/mcheli-mini/.local/bin/claude daemon run\n"
+        runner = FakeRunner({**healthy_answers(self.cfg), (ch.PS,): ok(ps),
+                             (ch.LAUNCHCTL, "list"): ch.Run(113, "", "Could not find service")})
+        r = ch.check_daemon(self.cfg, runner)
+        self.assertIn("is not loaded", r.detail)
+        self.assertFalse(ch.daemon_heal_wanted(r))
+
     def test_no_daemon_is_alert_only(self):
         runner = FakeRunner({**healthy_answers(self.cfg), (ch.PS,): ok("    1     0 /sbin/launchd\n")})
         r = ch.check_daemon(self.cfg, runner)
