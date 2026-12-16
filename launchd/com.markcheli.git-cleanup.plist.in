@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: `git-cleanup install` fills in @HOME@ and @SCRIPT@ and installs it as
+     ~/Library/LaunchAgents/com.markcheli.git-cleanup.plist, then bootstraps it into gui/$UID.
+     Sundays at 04:30 (local time) it removes finished agent worktrees and branches in ~/repos.
+     If the Mac is asleep then, launchd runs it on the next wake (launchd.plist(5)). See bin/git-cleanup. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.markcheli.git-cleanup</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>@SCRIPT@</string>
+  </array>
+  <!-- In Mark's login session, so `git fetch` sees his GitHub credentials. -->
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Weekday</key><integer>0</integer>
+    <key>Hour</key><integer>4</integer>
+    <key>Minute</key><integer>30</integer>
+  </dict>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>@HOME@/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key><string>@HOME@</string>
+    <key>LANG</key><string>en_US.UTF-8</string>
+  </dict>
+  <key>WorkingDirectory</key><string>@HOME@</string>
+  <key>StandardOutPath</key><string>@HOME@/Library/Logs/git-cleanup/launchd.log</string>
+  <key>StandardErrorPath</key><string>@HOME@/Library/Logs/git-cleanup/launchd.log</string>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+</dict>
+</plist>

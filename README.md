@@ -95,6 +95,29 @@ launchctl list | grep claude-health        # is it loaded?
 
 The installed LaunchAgent runs `/usr/bin/python3 -I /Users/mcheli-mini/repos/dotfiles/bin/claude-health` from the main checkout, so `git pull` there updates it. Logs and state live in `~/Library/Logs/claude-health/` (`claude-health.log` one line per pass and per push, `launchd.log` the full output, `state.json` what is failing and when it was last pushed, plus current warnings, `last-run.json` every check's result from the latest pass, which the session-dispatch status page shows).
 
+### git-cleanup
+
+A weekly cleanup of what Claude Code sessions leave in `~/repos`: worktrees under `<repo>/.claude/worktrees/` and local branches (`session-bus/*`, `worktree-*`, `security/*`, ...). Sessions may not delete them themselves, so they piled up (652 local branches and 72 agent worktrees on 2026-12-16, when Mark approved this job). The LaunchAgent `com.markcheli.git-cleanup` runs `bin/git-cleanup` on Sundays at 04:30; if the Mac is asleep then, launchd runs it on the next wake.
+
+For each git repo directly under `~/repos` (a real `.git` folder) it runs `git fetch --prune origin`, then:
+
+- **worktrees** under `.claude/worktrees/` are removed with `git worktree remove` (never `--force`, so git itself refuses anything with changes or untracked files) when the worktree is clean, hasn't moved (HEAD or its reflog) in 24 hours and its branch is eligible (below). A lock written by a Claude session (`claude session <name> (pid N start <date>)`) is cleared only when that process is gone: no such pid, or the pid now belongs to a process started at another time. A live lock, or a lock in any other format, keeps the worktree;
+- **local branches** are deleted when eligible and not checked out in any worktree;
+- `git worktree prune` drops records of worktree folders that no longer exist.
+
+Eligible means: not `main`, `master`, origin's default branch or the main checkout's branch; not touched in the last 24 hours; and either **merged** into origin's default branch (an ancestor of it, or its whole change is already there as one commit, which is how squash merges look: checked with `git commit-tree` + `git cherry`), or its **upstream is gone** (`[gone]`: the GitHub branch was deleted) and its last commit is more than 7 days old. A branch whose upstream still exists, or that never had one, is kept unless merged, so unpushed work is never deleted. Nothing outside `~/repos` is touched. When the local `origin/HEAD` points at a branch the remote no longer has, the default branch is read with `git ls-remote --symref origin HEAD`.
+
+```bash
+python3 -I bin/git-cleanup --dry-run      # print what it would remove and why the rest stays; changes nothing
+python3 -I bin/git-cleanup                # one real pass (what the LaunchAgent runs); exit 1 on any error
+python3 -I bin/git-cleanup --repo cookbook --dry-run   # one repo only (repeatable)
+python3 -I bin/git-cleanup install        # write ~/Library/LaunchAgents/com.markcheli.git-cleanup.plist, bootstrap into gui/$UID
+python3 -I bin/git-cleanup uninstall      # boot it out and remove the plist
+python3 -m unittest tests/test_git_cleanup.py
+```
+
+Logs live in `~/Library/Logs/git-cleanup/`: `git-cleanup.log` (every unlock, removal and deletion with the branch's last commit, plus one summary line per run), `last-run.json` and `last-dry-run.json` (the full plan, what was kept and why, counts before and after), `launchd.log` (stdout/stderr). A run with errors (a failed fetch, a refused removal) sends one push to ntfy topic `homelab` through `claude-health`'s push helper; a clean run and a dry run send nothing. A deleted branch can be brought back from its sha in the log with `git branch <name> <sha>` until git's garbage collection drops the commit.
+
 ### Command policy hook
 
 Mac mini sessions run in permission mode `dontAsk`, which denies every command that would otherwise prompt. Allow rules in settings only match command prefixes, so `ssh -o BatchMode=yes 83rr-poweredge …`, a compound `cd repo && pnpm install`, or `rm -rf node_modules` were denied even when they were routine. `claude/hooks/command-policy.py` is a Claude Code `PreToolUse` hook that approves reviewed command shapes instead (Python 3 standard library, runs on `/usr/bin/python3`).
@@ -129,7 +152,7 @@ dotfiles/
 ├── config/          # git, vim, vscode, starship, claude, ssh
 ├── terminal/        # Dracula profile for Terminal.app
 ├── templates/       # gitconfig and ssh_config templates
-├── bin/             # Tools installed to ~/.local/bin (bus-session-reaper, claude-health)
+├── bin/             # Tools installed to ~/.local/bin (bus-session-reaper, claude-health, git-cleanup)
 ├── claude/          # Mac mini command policy hook, its policy and installer
 ├── launchd/         # LaunchAgent templates for the Mac mini
 └── tests/           # Unit tests (python3 -m unittest tests/...); CI runs them on every PR

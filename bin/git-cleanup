@@ -1,0 +1,661 @@
+#!/usr/bin/python3 -I
+"""git-cleanup: weekly removal of finished agent worktrees and branches in ~/repos.
+
+Why: Claude Code sessions on the Mac mini leave worktrees under
+~/repos/<repo>/.claude/worktrees and local branches (session-bus/*, worktree-*,
+security/*) behind. Sessions are not allowed to delete them, so on 2026-12-16
+Mark cleaned up by hand and approved this job.
+
+For each git repo directly under ~/repos (a real `.git` directory, not a link):
+  1. `git fetch --prune origin` so origin/HEAD and "[gone]" upstreams are current.
+     If the fetch fails the repo is skipped and the run counts as failed.
+  2. Worktrees under <repo>/.claude/worktrees/:
+     - a lock of the form "claude session <name> (pid N start <date>)" whose
+       process is gone (no such pid, or the pid now belongs to a process that
+       started at another time) is cleared; a live or unreadable lock is kept and
+       the worktree is left alone;
+     - the worktree is removed with `git worktree remove` (never --force) when it
+       has no changes and no untracked files and its branch (or detached HEAD)
+       is eligible (below).
+  3. Local branches are deleted when eligible and not checked out anywhere.
+  4. `git worktree prune`.
+
+Eligible = not main/master/origin's default branch/the main checkout's branch,
+not touched in the last 24 hours (reflog or worktree activity), and either
+  - merged into origin/HEAD: the tip is an ancestor of it, or the branch's whole
+    change is already there as one commit (a squash merge, found with
+    `git commit-tree` + `git cherry`), or
+  - its upstream is "[gone]" (the GitHub branch was deleted) and its last commit
+    is more than 7 days old.
+A branch whose upstream still exists is only deleted when merged (so unpushed
+commits on it are never lost), and a branch that never had an upstream likewise.
+Nothing outside ~/repos is touched: worktrees that live elsewhere are skipped.
+
+Logs: ~/Library/Logs/git-cleanup/git-cleanup.log (one line per action and a
+summary per run), last-run.json (the full plan and counts of the latest run).
+A failed run pushes once to ntfy (topic homelab) through claude-health's
+ntfy_push, the existing Mac mini helper; a clean run sends nothing.
+
+Usage:
+  git-cleanup --dry-run        # print what it would do; changes nothing, no push
+  git-cleanup                  # one real pass (what the LaunchAgent runs)
+  git-cleanup --repo NAME      # limit to ~/repos/NAME (repeatable)
+  git-cleanup install          # write the LaunchAgent (Sundays 04:30) and bootstrap it
+  git-cleanup uninstall        # boot it out and remove the plist
+
+Python 3 standard library only; runs on the macOS system python (3.9).
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+LABEL = "com.markcheli.git-cleanup"
+HOME = Path(os.environ.get("HOME") or str(Path.home()))
+GIT = "/usr/bin/git"
+PS = "/bin/ps"
+LAUNCHCTL = "/bin/launchctl"
+STALE_DAYS = 7
+RECENT_S = 24 * 3600
+PROTECTED = frozenset({"main", "master"})
+LOCK_RE = re.compile(r"^claude session .* \(pid (\d+) start (.+)\)$")
+LOCK_TIME_FMT = "%a %b %d %H:%M:%S %Y"  # written in UTC, e.g. "Wed Dec 16 12:31:52 2026"
+
+
+@dataclass
+class Config:
+    repos_root: Path = field(default_factory=lambda: Path(
+        os.environ.get("GIT_CLEANUP_REPOS", str(HOME / "repos"))))
+    log_dir: Path = field(default_factory=lambda: Path(
+        os.environ.get("GIT_CLEANUP_LOG_DIR", str(HOME / "Library" / "Logs" / "git-cleanup"))))
+    git: str = GIT
+    dry_run: bool = False
+    fetch: bool = True
+    only: List[str] = field(default_factory=list)
+    uid: int = field(default_factory=os.getuid)
+
+    @property
+    def log_file(self) -> Path:
+        return self.log_dir / "git-cleanup.log"
+
+    @property
+    def last_run_file(self) -> Path:
+        return self.log_dir / "last-run.json"
+
+
+# ── git ───────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class Out:
+    rc: Optional[int]
+    out: str
+    err: str
+
+
+def run(argv: List[str], timeout: float = 120, cwd: Optional[Path] = None) -> Out:
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    try:
+        p = subprocess.run(argv, cwd=str(cwd) if cwd else None, capture_output=True, text=True,
+                           timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return Out(None, "", f"timed out after {int(timeout)} s")
+    except OSError as exc:
+        return Out(None, "", str(exc))
+    return Out(p.returncode, p.stdout, p.stderr)
+
+
+def _tail(text: str) -> str:
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    return lines[-1][:200] if lines else ""
+
+
+class Repo:
+    def __init__(self, cfg: Config, path: Path):
+        self.cfg, self.path, self.name = cfg, path, path.name
+
+    def git(self, *args: str, timeout: float = 120, cwd: Optional[Path] = None) -> Out:
+        return run([self.cfg.git, "-C", str(cwd or self.path), *args], timeout=timeout)
+
+    def ok(self, *args: str, **kw) -> str:
+        r = self.git(*args, **kw)
+        if r.rc != 0:
+            raise GitError(f"git {' '.join(args)}: {_tail(r.err) or _tail(r.out) or r.rc}")
+        return r.out
+
+    @property
+    def git_dir(self) -> Path:
+        return self.path / ".git"
+
+
+class GitError(Exception):
+    pass
+
+
+@dataclass
+class Worktree:
+    path: str
+    head: str = ""
+    branch: Optional[str] = None  # short name, None when detached
+    locked: Optional[str] = None  # reason ("" when locked without one)
+    prunable: bool = False
+    bare: bool = False
+
+
+def _unquote(s: str) -> str:
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            return json.loads(s)
+        except ValueError:
+            return s[1:-1]
+    return s
+
+
+def parse_worktrees(porcelain: str) -> List[Worktree]:
+    out: List[Worktree] = []
+    cur: Optional[Worktree] = None
+    for line in porcelain.splitlines():
+        if not line.strip():
+            cur = None
+            continue
+        key, _, val = line.partition(" ")
+        if key == "worktree":
+            cur = Worktree(path=val)
+            out.append(cur)
+        elif cur is None:
+            continue
+        elif key == "HEAD":
+            cur.head = val
+        elif key == "branch":
+            cur.branch = val[len("refs/heads/"):] if val.startswith("refs/heads/") else val
+        elif key == "locked":
+            cur.locked = _unquote(val)
+        elif key == "prunable":
+            cur.prunable = True
+        elif key == "bare":
+            cur.bare = True
+    return out
+
+
+# ── locks ─────────────────────────────────────────────────────────────────
+
+
+def process_start(pid: int) -> Optional[float]:
+    """Epoch start time of a live pid, or None if there is no such process."""
+    r = run([PS, "-o", "lstart=", "-p", str(pid)], timeout=10)
+    text = r.out.strip()
+    if r.rc != 0 or not text:
+        return None
+    try:
+        return time.mktime(time.strptime(" ".join(text.split()), LOCK_TIME_FMT))  # local time
+    except ValueError:
+        return -1.0  # alive, start unreadable
+
+
+def lock_is_stale(reason: Optional[str], starter: Callable[[int], Optional[float]] = process_start) -> bool:
+    """True only for a claude-session lock whose process is provably gone."""
+    if reason is None:
+        return False
+    m = LOCK_RE.match(reason.strip())
+    if not m:
+        return False  # unknown lock format: leave it
+    pid = int(m.group(1))
+    try:
+        locked_at = datetime.strptime(" ".join(m.group(2).split()), LOCK_TIME_FMT).replace(
+            tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return False
+    started = starter(pid)
+    if started is None:
+        return True  # no such process
+    if started < 0:
+        return False  # alive and unreadable: keep
+    return abs(started - locked_at) > 2  # pid reused by another process
+
+
+# ── eligibility ───────────────────────────────────────────────────────────
+
+
+@dataclass
+class Branch:
+    name: str
+    sha: str
+    upstream: str
+    track: str
+    when: int
+
+
+def list_branches(repo: Repo) -> List[Branch]:
+    fmt = "%(refname:short)%00%(objectname)%00%(upstream)%00%(upstream:track)%00%(committerdate:unix)"
+    out = []
+    for line in repo.ok("for-each-ref", f"--format={fmt}", "refs/heads").splitlines():
+        parts = line.split("\0")
+        if len(parts) != 5:
+            continue
+        try:
+            when = int(parts[4] or 0)
+        except ValueError:
+            when = 0
+        out.append(Branch(parts[0], parts[1], parts[2], parts[3].strip(), when))
+    return out
+
+
+def is_ancestor(repo: Repo, commit: str, of: str) -> bool:
+    r = repo.git("merge-base", "--is-ancestor", commit, of)
+    if r.rc in (0, 1):
+        return r.rc == 0
+    raise GitError(f"merge-base --is-ancestor {commit} {of}: {_tail(r.err)}")
+
+
+def squash_merged(repo: Repo, commit: str, base: str) -> bool:
+    """The branch's whole change (merge-base..commit) already exists on base as one commit."""
+    mb = repo.git("merge-base", base, commit)
+    if mb.rc != 0 or not mb.out.strip():
+        return False
+    mb_sha = mb.out.strip()
+    tree = repo.git("rev-parse", f"{commit}^{{tree}}")
+    if tree.rc != 0:
+        return False
+    if tree.out.strip() == repo.git("rev-parse", f"{mb_sha}^{{tree}}").out.strip():
+        return False  # no change at all: is_ancestor already decided
+    tmp = repo.git("commit-tree", tree.out.strip(), "-p", mb_sha, "-m", "git-cleanup squash probe")
+    if tmp.rc != 0:
+        return False
+    ch = repo.git("cherry", base, tmp.out.strip())
+    return ch.rc == 0 and ch.out.strip().startswith("-")
+
+
+def merged_reason(repo: Repo, commit: str, base: str) -> Optional[str]:
+    if is_ancestor(repo, commit, base):
+        return "merged"
+    if squash_merged(repo, commit, base):
+        return "squash-merged"
+    return None
+
+
+def recently_active(paths: List[Path], now: float) -> bool:
+    for p in paths:
+        try:
+            if now - p.stat().st_mtime < RECENT_S:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def branch_verdict(repo: Repo, b: Branch, base: str, protected: set, now: float) -> Tuple[bool, str]:
+    """(delete?, why) for one branch, ignoring whether it is checked out."""
+    if b.name in protected:
+        return False, "protected"
+    if recently_active([repo.git_dir / "logs" / "refs" / "heads" / b.name], now):
+        return False, "touched in the last 24 h"
+    why = merged_reason(repo, b.sha, base)
+    if why:
+        return True, f"{why} into {base}"
+    age_days = (now - b.when) / 86400 if b.when else 0
+    if b.track == "[gone]":
+        if age_days > STALE_DAYS:
+            return True, f"upstream gone, last commit {age_days:.0f} days ago"
+        return False, f"upstream gone but last commit only {age_days:.1f} days ago"
+    if b.upstream:
+        return False, "not merged; upstream still exists"
+    return False, "not merged; never had an upstream"
+
+
+# ── one repo ──────────────────────────────────────────────────────────────
+
+
+@dataclass
+class RepoReport:
+    name: str
+    worktrees_before: int = 0
+    branches_before: int = 0
+    worktrees_after: int = 0
+    branches_after: int = 0
+    actions: List[str] = field(default_factory=list)   # done or would do
+    kept: List[str] = field(default_factory=list)       # notable skips
+    errors: List[str] = field(default_factory=list)
+
+
+def find_repos(cfg: Config) -> List[Path]:
+    root = cfg.repos_root
+    out = []
+    for p in sorted(root.iterdir()) if root.is_dir() else []:
+        if p.is_symlink() or not p.is_dir():
+            continue
+        if cfg.only and p.name not in cfg.only:
+            continue
+        g = p / ".git"
+        if g.is_dir() and not g.is_symlink():
+            out.append(p)
+    return out
+
+
+def _ref_exists(repo: Repo, short: str) -> bool:
+    return repo.git("rev-parse", "-q", "--verify", f"refs/remotes/{short}^{{commit}}").rc == 0
+
+
+def default_ref(repo: Repo, ask_remote: bool = True) -> Optional[str]:
+    """origin's default branch. A local origin/HEAD can be stale (it points at a
+    branch GitHub no longer has, e.g. after a master -> main rename); then ask
+    GitHub with `git ls-remote --symref origin HEAD`."""
+    r = repo.git("symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    if r.rc == 0 and r.out.strip() and _ref_exists(repo, r.out.strip()):
+        return r.out.strip()
+    if ask_remote:
+        ls = repo.git("ls-remote", "--symref", "origin", "HEAD", timeout=60)
+        m = re.search(r"^ref: refs/heads/(\S+)\s+HEAD$", ls.out, re.M) if ls.rc == 0 else None
+        if m and _ref_exists(repo, f"origin/{m.group(1)}"):
+            return f"origin/{m.group(1)}"
+    for cand in ("origin/main", "origin/master"):
+        if repo.git("rev-parse", "-q", "--verify", f"refs/remotes/{cand}").rc == 0:
+            return cand
+    return None
+
+
+def agent_worktrees(repo: Repo, wts: List[Worktree]) -> List[Worktree]:
+    base = (repo.path / ".claude" / "worktrees").resolve()
+    out = []
+    for wt in wts[1:]:  # the first record is the main worktree
+        try:
+            p = Path(wt.path).resolve()
+        except OSError:
+            continue
+        if p.parent == base:
+            out.append(wt)
+    return out
+
+
+def worktree_admin_dir(repo: Repo, wt: Worktree) -> Optional[Path]:
+    try:
+        text = (Path(wt.path) / ".git").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if text.startswith("gitdir:"):
+        return Path(text[len("gitdir:"):].strip())
+    return None
+
+
+def clean_repo(cfg: Config, path: Path, now: float, log: Callable[[str], None]) -> RepoReport:
+    repo = Repo(cfg, path)
+    rep = RepoReport(repo.name)
+    act = "would " if cfg.dry_run else ""
+
+    if repo.git("remote", "get-url", "origin").rc != 0:
+        rep.kept.append("no origin remote: skipped")
+        return rep
+    if cfg.fetch:
+        f = repo.git("fetch", "--prune", "--quiet", "origin", timeout=180)
+        if f.rc != 0:
+            rep.errors.append(f"fetch failed: {_tail(f.err) or f.rc}")
+            return rep
+    base = default_ref(repo, ask_remote=cfg.fetch)
+    if not base:
+        rep.errors.append("no origin/HEAD, origin/main or origin/master")
+        return rep
+
+    wts = parse_worktrees(repo.ok("worktree", "list", "--porcelain"))
+    ours = agent_worktrees(repo, wts)
+    branches = list_branches(repo)
+    rep.worktrees_before, rep.branches_before = len(ours), len(branches)
+
+    main_branch = wts[0].branch if wts else None
+    protected = set(PROTECTED) | {base.split("/", 1)[1]}
+    if main_branch:
+        protected.add(main_branch)
+    by_name = {b.name: b for b in branches}
+    removed_wt_branches = set()
+    unlocked = set()
+
+    for wt in ours:
+        label = f"worktree {Path(wt.path).name}"
+        if wt.prunable or not Path(wt.path).is_dir():
+            continue  # missing directory: `git worktree prune` handles it
+        if wt.locked is not None:
+            if not lock_is_stale(wt.locked):
+                rep.kept.append(f"{label}: locked by a live or unknown owner")
+                continue
+        admin = worktree_admin_dir(repo, wt)
+        # HEAD and its reflog move on checkout and commit; the index is left out on
+        # purpose because any `git status` (other tools run it) rewrites it.
+        if admin and recently_active([admin / "HEAD", admin / "logs" / "HEAD"], now):
+            rep.kept.append(f"{label}: active in the last 24 h")
+            continue
+        st = repo.git("--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all",
+                      cwd=Path(wt.path))
+        if st.rc != 0:
+            rep.errors.append(f"{label}: git status failed: {_tail(st.err)}")
+            continue
+        if st.out.strip():
+            rep.kept.append(f"{label}: has uncommitted or untracked changes")
+            continue
+        if wt.branch:
+            b = by_name.get(wt.branch)
+            if not b:
+                rep.kept.append(f"{label}: branch {wt.branch} not found")
+                continue
+            ok, why = branch_verdict(repo, b, base, protected, now)
+        else:
+            why = merged_reason(repo, wt.head, base)
+            ok, why = (True, f"detached HEAD {why} into {base}") if why else (False, "detached HEAD not merged")
+        if not ok:
+            rep.kept.append(f"{label} ({wt.branch or 'detached'}): {why}")
+            continue
+        if wt.locked is not None:
+            rep.actions.append(f"{act}unlock {label} (lock owner gone: {wt.locked})")
+            if not cfg.dry_run:
+                u = repo.git("worktree", "unlock", wt.path)
+                if u.rc != 0:
+                    rep.errors.append(f"{label}: unlock failed: {_tail(u.err)}")
+                    continue
+                log(f"{repo.name}: unlocked {label}")
+            unlocked.add(wt.path)
+        rep.actions.append(f"{act}remove {label} ({wt.branch or 'detached'}: {why})")
+        if not cfg.dry_run:
+            r = repo.git("worktree", "remove", wt.path)
+            if r.rc != 0:
+                rep.errors.append(f"{label}: worktree remove failed: {_tail(r.err)}")
+                continue
+            log(f"{repo.name}: removed {label} ({wt.branch or 'detached'}: {why})")
+        if wt.branch:
+            removed_wt_branches.add(wt.branch)
+
+    # Stale locks on worktrees we keep: clear them, the worktree stays.
+    for wt in ours:
+        if wt.locked is not None and wt.path not in unlocked and Path(wt.path).is_dir() \
+                and lock_is_stale(wt.locked):
+            label = f"worktree {Path(wt.path).name}"
+            rep.actions.append(f"{act}unlock {label} (lock owner gone; worktree kept)")
+            if not cfg.dry_run:
+                u = repo.git("worktree", "unlock", wt.path)
+                if u.rc != 0:
+                    rep.errors.append(f"{label}: unlock failed: {_tail(u.err)}")
+                else:
+                    log(f"{repo.name}: unlocked {label} (kept)")
+
+    # Branches checked out anywhere (after the removals above) are never deleted.
+    if cfg.dry_run:
+        checked_out = {w.branch for w in wts if w.branch} - removed_wt_branches
+    else:
+        checked_out = {w.branch for w in parse_worktrees(repo.ok("worktree", "list", "--porcelain")) if w.branch}
+    for b in branches:
+        if b.name in checked_out:
+            continue
+        ok, why = branch_verdict(repo, b, base, protected, now)
+        if not ok:
+            if why not in ("protected",):
+                rep.kept.append(f"branch {b.name}: {why}")
+            continue
+        rep.actions.append(f"{act}delete branch {b.name} ({why})")
+        if not cfg.dry_run:
+            cur = repo.git("rev-parse", "-q", "--verify", f"refs/heads/{b.name}")
+            if cur.rc != 0 or cur.out.strip() != b.sha:
+                rep.errors.append(f"branch {b.name}: moved during the run, left alone")
+                continue
+            d = repo.git("branch", "-D", b.name)
+            if d.rc != 0:
+                rep.errors.append(f"branch {b.name}: delete failed: {_tail(d.err)}")
+                continue
+            log(f"{repo.name}: deleted branch {b.name} at {b.sha} ({why})")
+
+    pr = repo.git("worktree", "prune", "-v", *(["-n"] if cfg.dry_run else []))
+    for line in (pr.out + pr.err).splitlines():
+        if line.strip():
+            rep.actions.append(f"{act}prune: {line.strip()}")
+    if pr.rc != 0:
+        rep.errors.append(f"worktree prune failed: {_tail(pr.err)}")
+
+    if cfg.dry_run:
+        rep.worktrees_after = rep.worktrees_before - sum(1 for a in rep.actions if a.startswith("would remove "))
+        rep.branches_after = rep.branches_before - sum(1 for a in rep.actions if a.startswith("would delete branch "))
+    else:
+        rep.worktrees_after = len(agent_worktrees(repo, parse_worktrees(repo.ok("worktree", "list", "--porcelain"))))
+        rep.branches_after = len(list_branches(repo))
+    return rep
+
+
+# ── run ───────────────────────────────────────────────────────────────────
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def log_line(cfg: Config, text: str) -> None:
+    try:
+        cfg.log_dir.mkdir(parents=True, exist_ok=True)
+        with cfg.log_file.open("a", encoding="utf-8") as fh:
+            fh.write(f"{_now_iso()} {'DRY ' if cfg.dry_run else ''}{text}\n")
+    except OSError:
+        pass
+
+
+def load_pusher() -> Callable[[str, str, int, List[str]], Tuple[bool, str]]:
+    """claude-health's ntfy_push (same repo): the Mac mini's existing push helper."""
+    src = Path(__file__).resolve().parent / "claude-health"
+    loader = importlib.machinery.SourceFileLoader("claude_health", str(src))
+    spec = importlib.util.spec_from_loader("claude_health", loader)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["claude_health"] = mod  # its dataclasses look the module up here
+    loader.exec_module(mod)
+    return lambda t, m, p, tg: mod.ntfy_push(t, m, p, tg)
+
+
+def run_all(cfg: Config, now: Optional[float] = None, out=sys.stdout,
+            pusher: Optional[Callable[[str, str, int, List[str]], Tuple[bool, str]]] = None) -> int:
+    now = now if now is not None else time.time()
+    reports: List[RepoReport] = []
+    for path in find_repos(cfg):
+        try:
+            rep = clean_repo(cfg, path, now, lambda s: log_line(cfg, s))
+        except GitError as exc:
+            rep = RepoReport(path.name, errors=[str(exc)])
+        except Exception as exc:  # one bad repo must not stop the rest
+            rep = RepoReport(path.name, errors=[f"{exc.__class__.__name__}: {exc}"])
+        reports.append(rep)
+
+    tot = {k: sum(getattr(r, k) for r in reports)
+           for k in ("worktrees_before", "worktrees_after", "branches_before", "branches_after")}
+    errors = [f"{r.name}: {e}" for r in reports for e in r.errors]
+    for r in reports:
+        if not (r.actions or r.errors or r.kept):
+            continue
+        print(f"== {r.name}  worktrees {r.worktrees_before}->{r.worktrees_after}  "
+              f"branches {r.branches_before}->{r.branches_after}", file=out)
+        for a in r.actions:
+            print(f"  + {a}", file=out)
+        for e in r.errors:
+            print(f"  ! {e}", file=out)
+        for k in r.kept:
+            print(f"  - keep {k}", file=out)
+    summary = (f"{len(reports)} repos; agent worktrees {tot['worktrees_before']} -> {tot['worktrees_after']}; "
+               f"local branches {tot['branches_before']} -> {tot['branches_after']}; {len(errors)} error(s)")
+    print(("DRY RUN: " if cfg.dry_run else "") + summary, file=out)
+    log_line(cfg, ("FAIL " if errors else "OK ") + summary + ("; " + "; ".join(errors) if errors else ""))
+
+    data = {"at": _now_iso(), "dry_run": cfg.dry_run, "totals": tot, "errors": errors,
+            "repos": [r.__dict__ for r in reports]}
+    try:
+        cfg.log_dir.mkdir(parents=True, exist_ok=True)
+        target = cfg.log_dir / ("last-dry-run.json" if cfg.dry_run else "last-run.json")
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        pass
+
+    if errors and not cfg.dry_run:
+        pusher = pusher or load_pusher()
+        msg = "\n".join(f"- {e}" for e in errors[:10])
+        if len(errors) > 10:
+            msg += f"\n(+{len(errors) - 10} more in ~/Library/Logs/git-cleanup/git-cleanup.log)"
+        ok, how = pusher("Mac mini: weekly git cleanup failed", msg, 3, ["warning", "mac-mini"])
+        log_line(cfg, f"PUSH {'sent' if ok else 'FAILED'} ({how})")
+    return 1 if errors else 0
+
+
+# ── install / uninstall ───────────────────────────────────────────────────
+
+
+def install(cfg: Config, script: Path, template: Path, out=sys.stdout) -> int:
+    cfg.log_dir.mkdir(parents=True, exist_ok=True)
+    text = template.read_text(encoding="utf-8").replace("@HOME@", str(HOME)).replace("@SCRIPT@", str(script))
+    plist = HOME / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_text(text, encoding="utf-8")
+    print(f"wrote {plist} (runs {script})", file=out)
+    domain = f"gui/{cfg.uid}"
+    subprocess.run([LAUNCHCTL, "bootout", f"{domain}/{LABEL}"], capture_output=True, check=False)
+    boot = subprocess.run([LAUNCHCTL, "bootstrap", domain, str(plist)], capture_output=True, text=True, check=False)
+    if boot.returncode != 0:
+        print(f"launchctl bootstrap failed: {(boot.stderr or boot.stdout).strip()}", file=sys.stderr)
+        return 1
+    listed = subprocess.run([LAUNCHCTL, "list", LABEL], capture_output=True, text=True, check=False)
+    print(f"LaunchAgent {LABEL} {'loaded' if listed.returncode == 0 else 'NOT loaded'} in {domain}", file=out)
+    return 0 if listed.returncode == 0 else 1
+
+
+def uninstall(cfg: Config, out=sys.stdout) -> int:
+    plist = HOME / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    subprocess.run([LAUNCHCTL, "bootout", f"gui/{cfg.uid}/{LABEL}"], capture_output=True, check=False)
+    if plist.exists():
+        plist.unlink()
+        print(f"removed {plist}", file=out)
+    print(f"LaunchAgent {LABEL} unloaded (logs left in {cfg.log_dir})", file=out)
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="git-cleanup", description=__doc__.split("\n\n")[0])
+    ap.add_argument("command", nargs="?", choices=["run", "install", "uninstall"], default="run")
+    ap.add_argument("--dry-run", action="store_true", help="print what would be done; change nothing, no push")
+    ap.add_argument("--no-fetch", action="store_true", help="skip `git fetch --prune` (uses the last fetch)")
+    ap.add_argument("--repo", action="append", default=[], help="only this repo under ~/repos (repeatable)")
+    args = ap.parse_args(argv)
+    cfg = Config(dry_run=args.dry_run, fetch=not args.no_fetch, only=args.repo)
+    if args.command == "install":
+        script = Path(__file__).resolve()
+        template = script.parent.parent / "launchd" / f"{LABEL}.plist.in"
+        if not template.exists():
+            print(f"plist template not found: {template}", file=sys.stderr)
+            return 1
+        return install(cfg, script, template)
+    if args.command == "uninstall":
+        return uninstall(cfg)
+    return run_all(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
