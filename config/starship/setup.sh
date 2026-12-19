@@ -12,6 +12,16 @@ echo "=== Starship Prompt Setup ==="
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
+# The upstream install script, fixed to the commit of a reviewed release
+# (starship v1.28.0) so the code piped to sh can't change under us. To move to
+# a newer installer, read the new install/install.sh and update the commit.
+STARSHIP_INSTALLER_COMMIT="ba231256ab937d08262f9081103eae88081d343f"
+STARSHIP_INSTALLER_URL="https://raw.githubusercontent.com/starship/starship/${STARSHIP_INSTALLER_COMMIT}/install/install.sh"
+
+install_starship_script() {
+    mkdir -p "$HOME/.local/bin" && curl --proto '=https' --tlsv1.2 -fsSL "$STARSHIP_INSTALLER_URL" | sh -s -- -y -b "$HOME/.local/bin"
+}
+
 # Install Starship based on OS
 install_starship() {
     export PATH="$HOME/.local/bin:$PATH"
@@ -30,7 +40,7 @@ install_starship() {
                 brew install starship
             else
                 echo "Installing Starship via curl..."
-                mkdir -p "$HOME/.local/bin" && curl --proto '=https' --tlsv1.2 -fsSL https://starship.rs/install.sh | sh -s -- -y -b "$HOME/.local/bin"
+                install_starship_script
             fi
             ;;
 
@@ -39,7 +49,7 @@ install_starship() {
             if command -v apt-get &>/dev/null && [ -f /etc/debian_version ]; then
                 # Debian/Ubuntu - unfortunately no official package, use curl
                 echo "Installing Starship via curl (Debian/Ubuntu)..."
-                mkdir -p "$HOME/.local/bin" && curl --proto '=https' --tlsv1.2 -fsSL https://starship.rs/install.sh | sh -s -- -y -b "$HOME/.local/bin"
+                install_starship_script
             elif command -v dnf &>/dev/null; then
                 # Fedora
                 sudo dnf install starship
@@ -49,7 +59,7 @@ install_starship() {
             else
                 # Fallback to curl install
                 echo "Installing Starship via curl..."
-                mkdir -p "$HOME/.local/bin" && curl --proto '=https' --tlsv1.2 -fsSL https://starship.rs/install.sh | sh -s -- -y -b "$HOME/.local/bin"
+                install_starship_script
             fi
             ;;
 

@@ -28,8 +28,9 @@ if command -v vim &>/dev/null; then
     # Ensure vim-plug is installed first
     if [[ ! -f ~/.vim/autoload/plug.vim ]]; then
         echo "Installing vim-plug..."
-        curl -fLo ~/.vim/autoload/plug.vim --create-dirs \
-            https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim
+        # Fixed to the commit of vim-plug 0.15.0 so the file can't change under us
+        curl --proto '=https' --tlsv1.2 -fLo ~/.vim/autoload/plug.vim --create-dirs \
+            https://raw.githubusercontent.com/junegunn/vim-plug/4c4e56b5f7384369927a075804b6a17de7644edd/plug.vim
     fi
 
     # Check if we're in a non-interactive environment
